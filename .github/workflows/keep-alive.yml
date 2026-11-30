@@ -1,9 +1,9 @@
 name: Keep Backend Alive
 
 on:
-  schedule:
-    # Offset by 4 minutes from the main website pinger for continuous 4-minute heartbeat
-    - cron: '*/7 * * * *'
+  # Scheduled cron disabled in favor of 9 AM - 10 PM IST cron-job.org keep-alive (keeps Render within 750 free hrs/mo)
+  # schedule:
+  #   - cron: '*/7 * * * *'
   workflow_dispatch:
 
 concurrency:
