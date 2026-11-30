@@ -361,7 +361,13 @@ class ReviewService:
         )
 
         draft.status = publish_res.get("status", ReplyStatus.APPROVED_NOT_PUBLISHED.value)
-        review.has_replied = True
+        if draft.status in (
+            ReplyStatus.PUBLISHED_TO_GOOGLE.value,
+            ReplyStatus.SIMULATED_DEMO_APPROVAL.value,
+        ):
+            review.has_replied = True
+        else:
+            review.has_replied = False
         if draft.status == ReplyStatus.PUBLISHED_TO_GOOGLE.value:
             draft.published_at = now
 

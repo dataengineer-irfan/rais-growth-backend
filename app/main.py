@@ -28,12 +28,12 @@ from app.api.routes_integrations import router as integrations_router
 
 
 async def _drive_autopilot_loop():
-    """Hands-free watcher: every 3 minutes scans Drive & executes due durable scheduled workflows."""
+    """Hands-free watcher: every 15 minutes scans Drive & executes due durable scheduled workflows (lets Neon auto-suspend between ticks)."""
     from app.services.automation_engine import automation_engine
 
     while True:
         try:
-            await asyncio.sleep(180)
+            await asyncio.sleep(900)
             async with AsyncSessionLocal() as session:
                 await _run_autopilot_locked(session)
                 await automation_engine.run_due_scheduled_workflows(session)

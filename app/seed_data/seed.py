@@ -1,4 +1,5 @@
 from datetime import datetime, timezone, timedelta
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from app.core.config import settings
@@ -8,6 +9,167 @@ from app.models.entities import (
     KeywordTarget, CompetitorSnapshot, AutomationSetting, PostStatus, VerificationStatus,
     Review, ReviewReplyDraft, ReviewOrigin, SentimentType, GoogleConnection, BusinessLocation
 )
+
+AUTHENTIC_LIVE_REVIEWS = [
+    {
+        "google_review_id": "gmb-live-imranshaikphs-05",
+        "author_name": "Imranshaikphs",
+        "author_photo_url": None,
+        "rating": 5,
+        "comment": "Always be in touch",
+        "create_time": datetime(2026, 11, 29, 18, 0, tzinfo=timezone.utc),
+        "sentiment": SentimentType.POSITIVE,
+        "is_complaint": False,
+        "has_replied": False,
+        "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
+        "reply_english": (
+            "Thank you so much Imran garu for your 5-star review and continued trust in RAIS Agencies Rayachoty! "
+            "We are always in touch via WhatsApp at 9347453135 and ready at our Sundupalli Road depot for daily -18°C cold-chain dispatch."
+        ),
+        "reply_telugu": (
+            "ఇమ్రాన్ గారు, మీ 5-స్టార్ రివ్యూ మరియు నమ్మకానికి హృదయపూర్వక ధన్యవాదాలు! "
+            "మా సుండుపల్లి రోడ్డు డిపో మరియు వాట్సాప్ (9347453135) ద్వారా మేము ఎల్లప్పుడూ మీకు అందుబాటులో ఉంటాము."
+        ),
+    },
+    {
+        "google_review_id": "gmb-live-hidayathullah-00",
+        "author_name": "Hidayathullah H",
+        "author_photo_url": None,
+        "rating": 5,
+        "comment": (
+            "RAIS Agencies is a great place in Rayachoty for frozen food products and food packaging materials. "
+            "They offer a good range of products including Milky Mist mozzarella cheese, pizza bases, burger buns, "
+            "French fries, chicken nuggets, sauces and other restaurant supplies. Good product quality, competitive "
+            "prices and responsive service. A useful supplier for cafes, restaurants, bakeries and QSR businesses. "
+            "They also provide delivery to nearby areas. Highly recommended for frozen food and packaging requirements!"
+        ),
+        "create_time": datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc),
+        "sentiment": SentimentType.POSITIVE,
+        "is_complaint": False,
+        "has_replied": True,
+        "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
+        "reply_english": (
+            "Thank you so much Hidayathullah garu for your fantastic review and for sharing product photos! 🙏 "
+            "We are proud to support local cafes, restaurants, bakeries, and QSRs across Rayachoty and our nearby delivery "
+            "corridors with certified cold-chain frozen foods and high-quality printed packaging materials "
+            "(pizza boxes, burger clamshells, and fried chicken buckets). We look forward to fulfilling your next kitchen order!"
+        ),
+        "reply_telugu": (
+            "హిదాయతుల్లా గారు, మీ అద్భుతమైన రివ్యూ మరియు ఫోటోలు పంచుకున్నందుకు చాలా ధన్యవాదాలు! "
+            "రాయచోటి మరియు పరిసర ప్రాంతాల్లోని హోటళ్లు, కేఫ్‌లకు నాణ్యమైన ఫ్రోజెన్ ఫుడ్స్ మరియు ప్యాకేజింగ్ మెటీరియల్స్ సరఫరా చేయడంలో మేము ఎల్లప్పుడూ ముందుంటాము."
+        ),
+    },
+    {
+        "google_review_id": "gmb-live-sahul-03",
+        "author_name": "Sahul N",
+        "author_photo_url": None,
+        "rating": 5,
+        "comment": (
+            "The ultimate destination in Rayachoti for all your frozen food needs. "
+            "Great selection, fresh stock, and excellent convenience. A must-visit.."
+        ),
+        "create_time": datetime(2026, 11, 14, 16, 30, tzinfo=timezone.utc),
+        "sentiment": SentimentType.POSITIVE,
+        "is_complaint": False,
+        "has_replied": True,
+        "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
+        "reply_english": (
+            "Thank you Sahul N for calling us the ultimate destination for frozen food in Rayachoty! "
+            "We work hard to ensure fresh inventory of french fries, momos, burger patties, and packaging is always in stock beside Indel Bank."
+        ),
+        "reply_telugu": (
+            "సాహుల్ గారు, మీ గొప్ప ప్రశంసకు హృదయపూర్వక ధన్యవాదాలు! "
+            "రాయచోటిలోని ప్రతి ఫాస్ట్ ఫుడ్ మరియు కేఫ్ కి ఫ్రెష్ స్టాక్ మరియు పూర్తి వెరైటీ అందుబాటులో ఉంచడమే మా ధ్యేయం."
+        ),
+    },
+    {
+        "google_review_id": "gmb-live-shyam-04",
+        "author_name": "Shyam Krishna",
+        "author_photo_url": None,
+        "rating": 5,
+        "comment": "Good quality and affordable price",
+        "create_time": datetime(2026, 10, 20, 11, 0, tzinfo=timezone.utc),
+        "sentiment": SentimentType.POSITIVE,
+        "is_complaint": False,
+        "has_replied": True,
+        "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
+        "reply_english": (
+            "Thank you Shyam Krishna for appreciating our quality and wholesale pricing! "
+            "RAIS Agencies is committed to delivering the best commercial rates for Rayachoty's food entrepreneurs."
+        ),
+        "reply_telugu": (
+            "శ్యామ్ కృష్ణ గారు, నాణ్యత మరియు సరసమైన ధరలపై మీ ప్రశంసకు చాలా ధన్యవాదాలు! "
+            "ఎల్లప్పుడూ మీకు ఉత్తమ హోల్‌సేల్ సేవలు అందిస్తాము."
+        ),
+    },
+    {
+        "google_review_id": "gmb-live-harshavardhana-01",
+        "author_name": "Harshavardhana Raju",
+        "author_photo_url": None,
+        "rating": 5,
+        "comment": (
+            "We had an excellent experience with RAIS Agencies Rayachoti! All their frozen food products are fresh, "
+            "tasty, and of great quality, with very reasonable prices. They have a well-managed team that understands "
+            "our business needs and delivers on time."
+        ),
+        "create_time": datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
+        "sentiment": SentimentType.POSITIVE,
+        "is_complaint": False,
+        "has_replied": True,
+        "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
+        "reply_english": (
+            "Thank you Harshavardhana Raju garu! We are proud to support your commercial food requirements with reliable "
+            "-18°C cold chain logistics and wholesale pricing across Rayachoty. We appreciate your partnership!"
+        ),
+        "reply_telugu": (
+            "హర్షవర్ధన రాజు గారు, మీ పాజిటివ్ రివ్యూకు చాలా ధన్యవాదాలు! "
+            "రాయచోటిలో మీ వ్యాపార అవసరాలకు అనుగుణంగా నాణ్యమైన ఫ్రోజెన్ ఫుడ్స్ మరియు సరైన సమయానికి డెలివరీ అందించడం మా బాధ్యత."
+        ),
+    },
+]
+
+
+async def ensure_authentic_live_reviews(db: AsyncSession, commit: bool = False) -> int:
+    """Guarantees all 5 authentic live Google Maps reviews exist with bilingual drafts (never overwrites existing rows)."""
+    existing_ids = set(
+        (await db.execute(select(Review.google_review_id))).scalars().all()
+    )
+    inserted = 0
+    for r_data in AUTHENTIC_LIVE_REVIEWS:
+        if r_data["google_review_id"] in existing_ids:
+            continue
+        new_r = Review(
+            google_review_id=r_data["google_review_id"],
+            author_name=r_data["author_name"],
+            author_photo_url=r_data.get("author_photo_url"),
+            rating=r_data["rating"],
+            comment=r_data["comment"],
+            create_time=r_data["create_time"],
+            sentiment=r_data["sentiment"],
+            is_complaint=r_data["is_complaint"],
+            has_replied=r_data["has_replied"],
+            origin=r_data["origin"],
+        )
+        db.add(new_r)
+        await db.flush()
+        db.add(
+            ReviewReplyDraft(
+                review_id=new_r.id,
+                reply_english=r_data["reply_english"],
+                reply_telugu=r_data["reply_telugu"],
+                is_approved=r_data["has_replied"],
+                status="PUBLISHED_TO_GOOGLE" if r_data["has_replied"] else "PENDING_APPROVAL",
+            )
+        )
+        inserted += 1
+
+    if commit and inserted:
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            return 0
+    return inserted
 
 INITIAL_SKUS = [
     {
@@ -549,106 +711,7 @@ async def seed_initial_data(db: AsyncSession):
             db.add(post)
 
     # 8. Seed Verified Authentic Reviews with Pending Bilingual Approval Drafts (Live Google Maps Reviews)
-    initial_reviews_data = [
-        {
-            "google_review_id": "gmb-live-hidayathullah-00",
-            "author_name": "Hidayathullah H",
-            "author_photo_url": None,
-            "rating": 5,
-            "comment": "RAIS Agencies is a great place in Rayachoty for frozen food products and food packaging materials. They offer a good range of products including Milky Mist mozzarella cheese, pizza bases, burger buns, French fries, chicken nuggets, sauces and other restaurant supplies. Good product quality, competitive prices and responsive service. A useful supplier for cafes, restaurants, bakeries and QSR businesses. They also provide delivery to nearby areas. Highly recommended for frozen food and packaging requirements!",
-            "create_time": datetime(2026, 11, 21, 18, 0, tzinfo=timezone.utc),
-            "sentiment": SentimentType.POSITIVE,
-            "is_complaint": False,
-            "has_replied": True,
-            "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
-            "reply_english": "Thank you so much Hidayathullah garu for your fantastic review and for sharing product photos! 🙏 We are proud to support local cafes, restaurants, bakeries, and QSRs across Rayachoty and our nearby delivery corridors with certified cold-chain frozen foods and high-quality printed packaging materials (pizza boxes, burger clamshells, and fried chicken buckets). We look forward to fulfilling your next kitchen order!",
-            "reply_telugu": "హిదాయతుల్లా గారు, మీ అద్భుతమైన రివ్యూ మరియు ఫోటోలు పంచుకున్నందుకు చాలా ధన్యవాదాలు! రాయచోటి మరియు పరిసర ప్రాంతాల్లోని హోటళ్లు, కేఫ్‌లకు నాణ్యమైన ఫ్రోజెన్ ఫుడ్స్ మరియు ప్యాకేజింగ్ మెటీరియల్స్ సరఫరా చేయడంలో మేము ఎల్లప్పుడూ ముందుంటాము."
-        },
-        {
-            "google_review_id": "gmb-live-athiq-02",
-            "author_name": "MOHAMMED ATHIQ UR RAHMAN SHAIK",
-            "author_photo_url": None,
-            "rating": 5,
-            "comment": "Had a really good experience with RAIS Agencies. The frozen food quality is really good, fresh, and available at very reasonable prices compared to other places. Good quality products at budget-friendly prices. Overall, very happy with the experience and would definitely recommend this place!",
-            "create_time": datetime(2026, 11, 15, 14, 0, tzinfo=timezone.utc),
-            "sentiment": SentimentType.POSITIVE,
-            "is_complaint": False,
-            "has_replied": True,
-            "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
-            "reply_english": "Thank you Mohammed Athiq Ur Rahman Shaik for your wonderful feedback! At RAIS Agencies, maintaining top frozen food quality at budget-friendly wholesale rates for Rayachoty's food businesses is our top priority. We look forward to serving you regularly!",
-            "reply_telugu": "మొహమ్మద్ అతీక్ ఉర్ రెహ్మాన్ షేక్ గారు, మీ విలువైన అభిప్రాయానికి ధన్యవాదాలు! రాయచోటిలోని వ్యాపారాలకు అత్యుత్తమ నాణ్యతతో సరసమైన హోల్‌సేల్ ధరలకే ఫ్రోజెన్ ఫుడ్స్ అందించడమే మా లక్ష్యం."
-        },
-        {
-            "google_review_id": "gmb-live-sahul-03",
-            "author_name": "Sahul N",
-            "author_photo_url": None,
-            "rating": 5,
-            "comment": "The ultimate destination in Rayachoti for all your frozen food needs. Great selection, fresh stock, and excellent convenience. A must-visit..",
-            "create_time": datetime(2026, 11, 14, 16, 30, tzinfo=timezone.utc),
-            "sentiment": SentimentType.POSITIVE,
-            "is_complaint": False,
-            "has_replied": True,
-            "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
-            "reply_english": "Thank you Sahul N for calling us the ultimate destination for frozen food in Rayachoty! We work hard to ensure fresh inventory of french fries, momos, burger patties, and packaging is always in stock beside Indel Bank.",
-            "reply_telugu": "సాహుల్ గారు, మీ గొప్ప ప్రశంసకు హృదయపూర్వక ధన్యవాదాలు! రాయచోటిలోని ప్రతి ఫాస్ట్ ఫుడ్ మరియు కేఫ్ కి ఫ్రెష్ స్టాక్ మరియు పూర్తి వెరైటీ అందుబాటులో ఉంచడమే మా ధ్యేయం."
-        },
-        {
-            "google_review_id": "gmb-live-harshavardhana-01",
-            "author_name": "Harshavardhana Raju",
-            "author_photo_url": None,
-            "rating": 5,
-            "comment": "We had an excellent experience with RAIS Agencies Rayachoti! All their frozen food products are fresh, tasty, and of great quality, with very reasonable prices. They have a well-managed team that understands our business needs and delivers on time.",
-            "create_time": datetime(2026, 10, 15, 10, 0, tzinfo=timezone.utc),
-            "sentiment": SentimentType.POSITIVE,
-            "is_complaint": False,
-            "has_replied": True,
-            "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
-            "reply_english": "Thank you Harshavardhana Raju garu! We are proud to support your commercial food requirements with reliable -18°C cold chain logistics and wholesale pricing across Rayachoty. We appreciate your partnership!",
-            "reply_telugu": "హర్షవర్ధన రాజు గారు, మీ పాజిటివ్ రివ్యూకు చాలా ధన్యవాదాలు! రాయచోటిలో మీ వ్యాపార అవసరాలకు అనుగుణంగా నాణ్యమైన ఫ్రోజెన్ ఫుడ్స్ మరియు సరైన సమయానికి డెలివరీ అందించడం మా బాధ్యత."
-        },
-        {
-            "google_review_id": "gmb-live-shyam-04",
-            "author_name": "Shyam Krishna",
-            "author_photo_url": None,
-            "rating": 5,
-            "comment": "Good quality and affordable price",
-            "create_time": datetime(2026, 10, 20, 11, 0, tzinfo=timezone.utc),
-            "sentiment": SentimentType.POSITIVE,
-            "is_complaint": False,
-            "has_replied": True,
-            "origin": ReviewOrigin.GOOGLE_AUTHENTIC,
-            "reply_english": "Thank you Shyam Krishna for appreciating our quality and wholesale pricing! RAIS Agencies is committed to delivering the best commercial rates for Rayachoty's food entrepreneurs.",
-            "reply_telugu": "శ్యామ్ కృష్ణ గారు, నాణ్యత మరియు సరసమైన ధరలపై మీ ప్రశంసకు చాలా ధన్యవాదాలు! ఎల్లప్పుడూ మీకు ఉత్తమ హోల్‌సేల్ సేవలు అందిస్తాము."
-        }
-    ]
-
-    for r_data in initial_reviews_data:
-        r_stmt = select(Review).where(Review.google_review_id == r_data["google_review_id"])
-        r_res = await db.execute(r_stmt)
-        if not r_res.scalar_one_or_none():
-            new_r = Review(
-                google_review_id=r_data["google_review_id"],
-                author_name=r_data["author_name"],
-                author_photo_url=r_data.get("author_photo_url"),
-                rating=r_data["rating"],
-                comment=r_data["comment"],
-                create_time=r_data["create_time"],
-                sentiment=r_data["sentiment"],
-                is_complaint=r_data["is_complaint"],
-                has_replied=r_data["has_replied"],
-                origin=r_data["origin"]
-            )
-            db.add(new_r)
-            await db.flush()
-
-            draft = ReviewReplyDraft(
-                review_id=new_r.id,
-                reply_english=r_data["reply_english"],
-                reply_telugu=r_data["reply_telugu"],
-                is_approved=r_data["has_replied"],
-                status="PUBLISHED_TO_GOOGLE" if r_data["has_replied"] else "PENDING_APPROVAL"
-            )
-            db.add(draft)
+    await ensure_authentic_live_reviews(db)
 
     # 9. Seed Official Google Business Location & Production Connection
     loc_stmt = select(BusinessLocation).where(BusinessLocation.location_id == "locations/17901714523973178723")

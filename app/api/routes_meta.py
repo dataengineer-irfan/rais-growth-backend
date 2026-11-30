@@ -1,6 +1,11 @@
-from typing import Optional
+import asyncio
+import os
+import subprocess
+import tempfile
+import time
+from typing import Dict, Optional, Tuple
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,9 +59,105 @@ async def disconnect_meta_account(db: AsyncSession = Depends(get_db)):
     }
 
 
-@router.get("/media-stream/{drive_file_id}")
+# Short-lived cache prevents repeated Drive downloads + ffmpeg remuxing when Meta issues HEAD + Range GETs.
+_MEDIA_STREAM_CACHE: Dict[Tuple[str, int], Tuple[float, bytes]] = {}
+_MEDIA_CACHE_TTL_SECONDS = 300
+
+
+def _remux_mp4_strip_edit_lists(video_bytes: bytes) -> bytes:
+    """
+    Strip MP4 edit lists (edts/elst) and move moov atom to the front when present.
+    Veo-generated MP4s embed edit lists that Meta's Reels API rejects with error 2207077;
+    stream-copy remuxing fixes the container without re-encoding or changing video pixels.
+    """
+    moov_pos = video_bytes.find(b"moov")
+    mdat_pos = video_bytes.find(b"mdat")
+    needs_fix = (
+        b"edts" in video_bytes
+        or b"elst" in video_bytes
+        or (0 <= mdat_pos < moov_pos)
+    )
+    if not needs_fix:
+        return video_bytes
+
+    try:
+        import imageio_ffmpeg
+
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return video_bytes
+
+    with tempfile.TemporaryDirectory(prefix="meta_remux_") as tmpdir:
+        in_path = os.path.join(tmpdir, "in.mp4")
+        out_path = os.path.join(tmpdir, "out.mp4")
+        with open(in_path, "wb") as f:
+            f.write(video_bytes)
+        proc = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-y",
+                "-i",
+                in_path,
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                "-use_editlist",
+                "0",
+                out_path,
+            ],
+            capture_output=True,
+            timeout=60,
+        )
+        if proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 0:
+            with open(out_path, "rb") as f:
+                return f.read()
+    return video_bytes
+
+
+def _parse_byte_range(range_header: str, total_size: int) -> Optional[Tuple[int, int]]:
+    """Parse an HTTP `bytes=...` Range header into inclusive `(start, end)` offsets, or None if invalid."""
+    if not range_header.lower().startswith("bytes=") or total_size <= 0:
+        return None
+    spec = range_header[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    try:
+        if not start_s:
+            suffix = int(end_s)
+            if suffix <= 0:
+                return None
+            return max(0, total_size - suffix), total_size - 1
+        start = int(start_s)
+        end = int(end_s) if end_s else total_size - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total_size or end < start:
+        return None
+    return start, min(end, total_size - 1)
+
+
+async def _get_normalized_meta_video(drive_file_id: str, db: AsyncSession) -> bytes:
+    """Downloads a Drive MP4 (using short-lived normalized cache) and strips edit lists for Meta ingestion."""
+    raw_bytes = await download_drive_video_bytes(drive_file_id, db)
+    cache_key = (drive_file_id, len(raw_bytes))
+    now = time.monotonic()
+    cached = _MEDIA_STREAM_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _MEDIA_CACHE_TTL_SECONDS:
+        return cached[1]
+
+    normalized = await asyncio.to_thread(_remux_mp4_strip_edit_lists, raw_bytes)
+    if len(_MEDIA_STREAM_CACHE) >= 2:
+        _MEDIA_STREAM_CACHE.clear()
+    _MEDIA_STREAM_CACHE[cache_key] = (now, normalized)
+    return normalized
+
+
+@router.api_route("/media-stream/{drive_file_id}", methods=["GET", "HEAD"])
 async def stream_drive_video_for_meta(
     drive_file_id: str,
+    request: Request,
     exp: int = Query(..., description="Unix expiry timestamp"),
     sig: str = Query(..., description="HMAC-SHA256 signature"),
     db: AsyncSession = Depends(get_db),
@@ -70,14 +171,40 @@ async def stream_drive_video_for_meta(
             status_code=403, detail="Invalid or expired Meta media stream signature."
         )
 
-    video_bytes = await download_drive_video_bytes(drive_file_id, db)
+    video_bytes = await _get_normalized_meta_video(drive_file_id, db)
+    total_size = len(video_bytes)
+    base_headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "private, max-age=300",
+    }
+
+    range_header = request.headers.get("range")
+    if range_header:
+        parsed = _parse_byte_range(range_header, total_size)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{total_size}", **base_headers},
+            )
+        start, end = parsed
+        chunk = b"" if request.method == "HEAD" else video_bytes[start : end + 1]
+        return Response(
+            content=chunk,
+            status_code=206,
+            media_type="video/mp4",
+            headers={
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{total_size}",
+                "Content-Length": str(end - start + 1),
+            },
+        )
+
     return Response(
-        content=video_bytes,
+        content=b"" if request.method == "HEAD" else video_bytes,
         media_type="video/mp4",
         headers={
-            "Content-Length": str(len(video_bytes)),
-            "Accept-Ranges": "bytes",
-            "Cache-Control": "private, max-age=300",
+            **base_headers,
+            "Content-Length": str(total_size),
         },
     )
 
