@@ -857,7 +857,7 @@ async def get_setup_guide():
         "step_3_oauth_credentials": {
             "title": "OAuth 2.0 Credentials & YouTube Channel",
             "instructions": [
-                "Under 'APIs & Services' -> 'Credentials', verify your OAuth 2.0 Web Client has Authorized redirect URI: https://rais-growth-backend.onrender.com/api/v1/google/callback",
+                "Under 'APIs & Services' -> 'Credentials', verify your OAuth 2.0 Web Client has Authorized redirect URI: https://rais-growth-backend-vdmt.onrender.com/api/v1/google/callback",
                 "Authorize with the Google account managing your RAIS Agencies YouTube channel."
             ]
         }
