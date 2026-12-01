@@ -43,6 +43,20 @@ async def _drive_autopilot_loop():
             pass
 
 
+async def _run_due_workflows_after_boot():
+    """Run due scheduled workflows only after Uvicorn has started serving /api/health and /media-stream."""
+    from app.services.automation_engine import automation_engine
+
+    try:
+        await asyncio.sleep(5)
+        async with AsyncSessionLocal() as session:
+            await automation_engine.run_due_scheduled_workflows(session)
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        pass
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     from app.services.automation_engine import automation_engine
@@ -53,17 +67,18 @@ async def lifespan(app: FastAPI):
         await seed_initial_data(session)
         await automation_engine.ensure_default_workflows(session)
         await automation_engine.recover_stale_executions(session)
-        await automation_engine.run_due_scheduled_workflows(session)
+    startup_wf_task = asyncio.create_task(_run_due_workflows_after_boot())
     autopilot_task = asyncio.create_task(_drive_autopilot_loop())
     try:
         yield
     finally:
-        # Shutdown: Cancel background watcher cleanly
-        autopilot_task.cancel()
-        try:
-            await autopilot_task
-        except asyncio.CancelledError:
-            pass
+        # Shutdown: Cancel background tasks cleanly
+        for task in (startup_wf_task, autopilot_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
 
 app = FastAPI(
     title=settings.PROJECT_NAME,
