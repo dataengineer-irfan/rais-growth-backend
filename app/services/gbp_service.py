@@ -1,3 +1,4 @@
+import logging
 import os
 import uuid
 import secrets
@@ -11,6 +12,14 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.core.security import encrypt_token, decrypt_token
 from app.models.entities import GoogleConnection, OAuthState, BusinessLocation
+
+logger = logging.getLogger("rais.gbp")
+
+
+class GoogleOAuthRevokedError(ValueError):
+    """Raised when Google explicitly revokes/expires the refresh token (e.g. invalid_grant)."""
+    pass
+
 
 def to_utc(dt: Optional[datetime]) -> Optional[datetime]:
     """Ensures datetime is offset-aware in UTC format for accurate comparison."""
@@ -324,7 +333,28 @@ class GBPService:
         try:
             resp = await client.post(self.oauth_token_url, data=payload)
             if resp.status_code != 200:
-                raise ValueError("Google token refresh failed or authorization was revoked.")
+                err_code = ""
+                err_desc = resp.text[:250]
+                try:
+                    err_json = resp.json()
+                    err_code = str(err_json.get("error") or "")
+                    err_desc = str(err_json.get("error_description") or err_desc)
+                except Exception:
+                    pass
+                logger.warning(
+                    "Google OAuth refresh HTTP %s (%s): %s",
+                    resp.status_code,
+                    err_code or "unknown",
+                    err_desc[:200],
+                )
+                if resp.status_code in (400, 401) and (
+                    err_code in ("invalid_grant", "unauthorized_client", "invalid_client")
+                    or not err_code
+                ):
+                    raise GoogleOAuthRevokedError(
+                        f"Google token refresh failed or authorization was revoked ({err_code or resp.status_code})."
+                    )
+                raise ValueError(f"Transient Google token refresh failure ({resp.status_code}): {err_desc[:120]}")
             return resp.json()
         finally:
             if should_close:
@@ -338,7 +368,8 @@ class GBPService:
     ) -> Optional[str]:
         """
         Retrieves valid access token from database, refreshing if expiring within 60 seconds.
-        Returns decrypted token string, or None if disconnected/revoked.
+        Only marks connection disconnected on explicit OAuth revocation (e.g. invalid_grant),
+        preserving the refresh token across transient network/5xx glitches.
         """
         if conn is None:
             stmt = select(GoogleConnection).where(GoogleConnection.is_connected == True).limit(1)
@@ -380,10 +411,15 @@ class GBPService:
                 conn.token_expiry = now + timedelta(seconds=expires_in)
                 await db.commit()
                 return new_access
-            except Exception:
-                # Mark connection inactive if refresh fails
+            except GoogleOAuthRevokedError as exc:
+                logger.warning("Google OAuth permanently revoked; marking disconnected: %s", exc)
                 conn.is_connected = False
                 await db.commit()
+                return None
+            except Exception as exc:
+                logger.warning("Transient Google token refresh failure (keeping connection active): %s", exc)
+                if plain_access and token_exp and token_exp > now:
+                    return plain_access
                 return None
 
         return plain_access
