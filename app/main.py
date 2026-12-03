@@ -28,52 +28,106 @@ from app.api.routes_integrations import router as integrations_router
 
 
 async def _drive_autopilot_loop():
-    """Hands-free watcher: every 15 minutes scans Drive & executes due durable scheduled workflows (lets Neon auto-suspend between ticks)."""
+    """Hands-free watcher: scans Drive 15s after cold boot, then every 15 minutes (lets Neon auto-suspend between ticks)."""
+    import logging
+    from app.core.database import wait_for_db_ready
     from app.services.automation_engine import automation_engine
 
+    logger = logging.getLogger("rais.autopilot")
+    first_cycle = True
     while True:
         try:
-            await asyncio.sleep(900)
+            await wait_for_db_ready()
+            await asyncio.sleep(15 if first_cycle else 900)
+            first_cycle = False
             async with AsyncSessionLocal() as session:
                 await _run_autopilot_locked(session)
                 await automation_engine.run_due_scheduled_workflows(session)
         except asyncio.CancelledError:
             break
         except Exception:
-            pass
+            first_cycle = False
+            logger.exception("[Auto-Pilot] Background Drive/workflow cycle failed")
+
+
+def _ensure_rais_logging() -> None:
+    import logging
+    import sys
+
+    rais_logger = logging.getLogger("rais")
+    if not rais_logger.handlers:
+        handler = logging.StreamHandler(sys.stdout)
+        handler.setFormatter(logging.Formatter("%(levelname)s [%(name)s] %(message)s"))
+        rais_logger.addHandler(handler)
+    rais_logger.setLevel(logging.INFO)
+    rais_logger.propagate = False
+
+
+async def _bootstrap_db_and_workflows():
+    """Run DB init/seed/recovery with retries in background so $PORT binds immediately on Render cold boot."""
+    import logging
+    import time
+    from app.core.database import finish_db_bootstrap
+    from app.services.automation_engine import automation_engine
+
+    logger = logging.getLogger("rais.startup")
+    t0 = time.monotonic()
+    try:
+        for attempt in range(1, 4):
+            try:
+                await init_db()
+                async with AsyncSessionLocal() as session:
+                    await seed_initial_data(session)
+                    await automation_engine.ensure_default_workflows(session)
+                    await automation_engine.recover_stale_executions(session)
+                logger.info(
+                    "Background DB bootstrap complete in %.2fs (attempt %d)",
+                    time.monotonic() - t0,
+                    attempt,
+                )
+                break
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Background DB bootstrap failed (attempt %d/3)", attempt)
+                if attempt < 3:
+                    await asyncio.sleep(attempt * 2.5)
+    finally:
+        finish_db_bootstrap()
 
 
 async def _run_due_workflows_after_boot():
-    """Run due scheduled workflows only after Uvicorn has started serving /api/health and /media-stream."""
+    """Run due scheduled workflows only after DB bootstrap finishes and Uvicorn is serving HTTP."""
+    import logging
+    from app.core.database import wait_for_db_ready
     from app.services.automation_engine import automation_engine
 
+    logger = logging.getLogger("rais.startup")
     try:
+        await wait_for_db_ready()
         await asyncio.sleep(5)
         async with AsyncSessionLocal() as session:
             await automation_engine.run_due_scheduled_workflows(session)
     except asyncio.CancelledError:
         pass
     except Exception:
-        pass
+        logger.exception("Post-boot workflow run failed")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    from app.services.automation_engine import automation_engine
+    from app.core.database import begin_db_bootstrap
 
-    # Startup: Initialize DB, Seed Data & Recover Interrupted Workflows
-    await init_db()
-    async with AsyncSessionLocal() as session:
-        await seed_initial_data(session)
-        await automation_engine.ensure_default_workflows(session)
-        await automation_engine.recover_stale_executions(session)
+    _ensure_rais_logging()
+    begin_db_bootstrap()
+    bootstrap_task = asyncio.create_task(_bootstrap_db_and_workflows())
     startup_wf_task = asyncio.create_task(_run_due_workflows_after_boot())
     autopilot_task = asyncio.create_task(_drive_autopilot_loop())
     try:
         yield
     finally:
         # Shutdown: Cancel background tasks cleanly
-        for task in (startup_wf_task, autopilot_task):
+        for task in (autopilot_task, startup_wf_task, bootstrap_task):
             task.cancel()
             try:
                 await task

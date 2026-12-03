@@ -1,9 +1,48 @@
-from typing import AsyncGenerator, Dict, Any
+import asyncio
+import logging
+from typing import AsyncGenerator, Dict, Any, Optional
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
 from sqlalchemy.orm import DeclarativeBase
 from sqlalchemy import text
 from app.core.config import settings
+
+logger = logging.getLogger("rais.database")
+
+_db_bootstrap_loop: Optional[asyncio.AbstractEventLoop] = None
+_db_ready_event: Optional[asyncio.Event] = None
+
+
+def begin_db_bootstrap() -> asyncio.Event:
+    """Marks that background DB init/seeding is underway on the current event loop."""
+    global _db_bootstrap_loop, _db_ready_event
+    loop = asyncio.get_running_loop()
+    ev = asyncio.Event()
+    _db_bootstrap_loop = loop
+    _db_ready_event = ev
+    return ev
+
+
+def finish_db_bootstrap() -> None:
+    """Signals waiting endpoints that background DB init/seeding has completed."""
+    if _db_ready_event is not None:
+        _db_ready_event.set()
+
+
+async def wait_for_db_ready(timeout: float = 45.0) -> None:
+    """Waits briefly if the lifespan DB bootstrap task on this loop is still running."""
+    if _db_ready_event is None or _db_bootstrap_loop is None:
+        return
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    if _db_bootstrap_loop is not running or _db_ready_event.is_set():
+        return
+    try:
+        await asyncio.wait_for(_db_ready_event.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        logger.warning("Timed out after %.1fs waiting for background DB bootstrap", timeout)
 
 
 def normalize_async_db_url(raw_url: str) -> tuple[str, Dict[str, Any]]:
@@ -60,6 +99,7 @@ class Base(DeclarativeBase):
     pass
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
+    await wait_for_db_ready()
     async with AsyncSessionLocal() as session:
         try:
             yield session
@@ -179,44 +219,77 @@ async def init_db():
             await conn.run_sync(migrate_sqlite_schema)
         else:
             def migrate_postgres_schema(sync_conn):
-                pg_alters = [
-                    "ALTER TABLE catalog_skus ADD COLUMN IF NOT EXISTS selling_price DOUBLE PRECISION",
-                    "ALTER TABLE catalog_skus ADD COLUMN IF NOT EXISTS price_unit VARCHAR(40)",
-                    "ALTER TABLE catalog_skus ADD COLUMN IF NOT EXISTS stock_quantity INTEGER",
-                    "ALTER TABLE catalog_skus ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
-                    "ALTER TABLE competitor_snapshots ADD COLUMN IF NOT EXISTS website_url VARCHAR(500)",
-                    "ALTER TABLE competitor_snapshots ADD COLUMN IF NOT EXISTS public_offers TEXT",
-                    "ALTER TABLE competitor_snapshots ADD COLUMN IF NOT EXISTS last_checked_at TIMESTAMPTZ",
-                    "ALTER TABLE competitor_snapshots ADD COLUMN IF NOT EXISTS change_history_json TEXT",
-                    "ALTER TABLE competitor_snapshots ADD COLUMN IF NOT EXISTS confidence VARCHAR(30) DEFAULT 'MANUAL'",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS assigned_owner VARCHAR(100) DEFAULT 'Depot Sales Lead'",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS lead_score INTEGER DEFAULT 50",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS segment VARCHAR(50) DEFAULT 'General B2B'",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS last_interaction_at TIMESTAMPTZ",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS next_followup_at TIMESTAMPTZ",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS preferences_json TEXT",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS opted_out_whatsapp BOOLEAN DEFAULT FALSE",
-                    "ALTER TABLE b2b_leads ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS media_type VARCHAR(30) DEFAULT 'image'",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS tags VARCHAR(300)",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS sku VARCHAR(50)",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS campaign_id INTEGER",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS file_hash VARCHAR(64)",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS usage_count INTEGER DEFAULT 0",
-                    "ALTER TABLE media_assets ADD COLUMN IF NOT EXISTS thumbnail_url VARCHAR(500)",
-                    "CREATE INDEX IF NOT EXISTS ix_media_assets_file_hash ON media_assets (file_hash)",
+                existing_cols = {
+                    (row[0], row[1])
+                    for row in sync_conn.execute(
+                        text(
+                            "SELECT table_name, column_name FROM information_schema.columns "
+                            "WHERE table_schema = 'public'"
+                        )
+                    ).fetchall()
+                }
+                pg_col_alters = [
+                    ("catalog_skus", "selling_price", "DOUBLE PRECISION"),
+                    ("catalog_skus", "price_unit", "VARCHAR(40)"),
+                    ("catalog_skus", "stock_quantity", "INTEGER"),
+                    ("catalog_skus", "updated_at", "TIMESTAMPTZ"),
+                    ("competitor_snapshots", "website_url", "VARCHAR(500)"),
+                    ("competitor_snapshots", "public_offers", "TEXT"),
+                    ("competitor_snapshots", "last_checked_at", "TIMESTAMPTZ"),
+                    ("competitor_snapshots", "change_history_json", "TEXT"),
+                    ("competitor_snapshots", "confidence", "VARCHAR(30) DEFAULT 'MANUAL'"),
+                    ("b2b_leads", "assigned_owner", "VARCHAR(100) DEFAULT 'Depot Sales Lead'"),
+                    ("b2b_leads", "lead_score", "INTEGER DEFAULT 50"),
+                    ("b2b_leads", "segment", "VARCHAR(50) DEFAULT 'General B2B'"),
+                    ("b2b_leads", "last_interaction_at", "TIMESTAMPTZ"),
+                    ("b2b_leads", "next_followup_at", "TIMESTAMPTZ"),
+                    ("b2b_leads", "preferences_json", "TEXT"),
+                    ("b2b_leads", "opted_out_whatsapp", "BOOLEAN DEFAULT FALSE"),
+                    ("b2b_leads", "updated_at", "TIMESTAMPTZ"),
+                    ("media_assets", "media_type", "VARCHAR(30) DEFAULT 'image'"),
+                    ("media_assets", "tags", "VARCHAR(300)"),
+                    ("media_assets", "sku", "VARCHAR(50)"),
+                    ("media_assets", "campaign_id", "INTEGER"),
+                    ("media_assets", "file_hash", "VARCHAR(64)"),
+                    ("media_assets", "usage_count", "INTEGER DEFAULT 0"),
+                    ("media_assets", "thumbnail_url", "VARCHAR(500)"),
                 ]
-                for stmt in pg_alters:
+                for tbl, col, col_def in pg_col_alters:
+                    if (tbl, col) not in existing_cols:
+                        stmt = f"ALTER TABLE {tbl} ADD COLUMN IF NOT EXISTS {col} {col_def}"
+                        try:
+                            sync_conn.execute(text(stmt))
+                        except Exception as exc:
+                            print(f"[DB MIGRATION WARNING] {stmt}: {exc}")
+
+                has_idx = sync_conn.execute(
+                    text("SELECT 1 FROM pg_indexes WHERE indexname = 'ix_media_assets_file_hash'")
+                ).scalar()
+                if not has_idx:
                     try:
-                        sync_conn.execute(text(stmt))
+                        sync_conn.execute(
+                            text("CREATE INDEX IF NOT EXISTS ix_media_assets_file_hash ON media_assets (file_hash)")
+                        )
                     except Exception as exc:
-                        print(f"[DB MIGRATION WARNING] {stmt}: {exc}")
+                        print(f"[DB MIGRATION WARNING] ix_media_assets_file_hash: {exc}")
 
             await conn.run_sync(migrate_postgres_schema)
 
     if not _db_url.startswith("sqlite"):
         async with engine.connect() as ac_conn:
             ac_conn = await ac_conn.execution_options(isolation_level="AUTOCOMMIT")
+            existing_enums = {
+                row[0]
+                for row in (
+                    await ac_conn.execute(
+                        text(
+                            "SELECT e.enumlabel FROM pg_enum e "
+                            "JOIN pg_type t ON e.enumtypid = t.oid "
+                            "WHERE t.typname = 'leadstatus'"
+                        )
+                    )
+                ).fetchall()
+            }
             for enum_val in (
                 "QUALIFIED",
                 "INTERESTED",
@@ -224,9 +297,10 @@ async def init_db():
                 "NOT_INTERESTED",
                 "FOLLOW_UP_REQUIRED",
             ):
-                try:
-                    await ac_conn.execute(
-                        text(f"ALTER TYPE leadstatus ADD VALUE IF NOT EXISTS '{enum_val}'")
-                    )
-                except Exception as exc:
-                    print(f"[DB MIGRATION WARNING] enum leadstatus add {enum_val}: {exc}")
+                if enum_val not in existing_enums:
+                    try:
+                        await ac_conn.execute(
+                            text(f"ALTER TYPE leadstatus ADD VALUE IF NOT EXISTS '{enum_val}'")
+                        )
+                    except Exception as exc:
+                        print(f"[DB MIGRATION WARNING] enum leadstatus add {enum_val}: {exc}")

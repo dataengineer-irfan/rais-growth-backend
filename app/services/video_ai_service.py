@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import json
+import logging
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from sqlalchemy import select
@@ -10,6 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.security import decrypt_token
 from app.models.entities import YouTubeDriveSetting
+
+logger = logging.getLogger("rais.video_ai")
 
 DEPOT_PHONE = "9347453135"
 DEPOT_ADDRESS = (
@@ -46,14 +50,17 @@ class VideoAIService:
         "https://generativelanguage.googleapis.com/v1beta/models/"
         "{model}:generateContent"
     )
+    FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+    FILES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_MODELS = (
-        "gemini-3-flash-preview",
         "gemini-2.5-flash",
         "gemini-flash-latest",
         "gemini-2.5-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
     )
-    MAX_INLINE_BYTES = 19 * 1024 * 1024  # Safe under 20MB inline Gemini limit
+    MAX_INLINE_BYTES = 12 * 1024 * 1024  # Safe under 20MB JSON payload after ~1.33x base64 expansion
+    MAX_FILES_API_BYTES = 50 * 1024 * 1024  # Safe in-memory video ceiling via Gemini Files API
 
     @classmethod
     async def resolve_gemini_key(cls, db: AsyncSession) -> Optional[str]:
@@ -170,6 +177,117 @@ class VideoAIService:
         }
 
     @classmethod
+    def _parse_json_text(cls, raw_text: str) -> Any:
+        cleaned = (raw_text or "{}").strip()
+        if cleaned.startswith("```"):
+            cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+            cleaned = re.sub(r"\s*```$", "", cleaned)
+        return json.loads(cleaned)
+
+    @classmethod
+    async def _upload_via_files_api(
+        cls,
+        http: httpx.AsyncClient,
+        gemini_api_key: str,
+        video_bytes: bytes,
+        file_name: str,
+    ) -> tuple[str, str]:
+        """Uploads MP4 >12MB via Gemini Files API so large clips avoid the 20MB inline JSON ceiling."""
+        upload_resp = await http.post(
+            cls.FILES_UPLOAD_URL,
+            params={"key": gemini_api_key},
+            headers={
+                "X-Goog-Upload-Protocol": "raw",
+                "X-Goog-Upload-Command": "start, upload, finalize",
+                "X-Goog-Upload-File-Name": file_name or "promo.mp4",
+                "Content-Type": "video/mp4",
+            },
+            content=video_bytes,
+        )
+        if upload_resp.status_code != 200:
+            raise ValueError(f"Gemini Files upload ({upload_resp.status_code}): {upload_resp.text[:200]}")
+
+        file_info = upload_resp.json().get("file") or {}
+        resource_name = str(file_info.get("name") or "")
+        file_uri = str(file_info.get("uri") or "")
+        state = str(file_info.get("state") or "ACTIVE")
+
+        polls = 0
+        while state == "PROCESSING" and resource_name and polls < 15:
+            polls += 1
+            await asyncio.sleep(1.0)
+            poll_resp = await http.get(
+                f"{cls.FILES_BASE_URL}/{resource_name}",
+                params={"key": gemini_api_key},
+            )
+            if poll_resp.status_code == 200:
+                poll_info = poll_resp.json()
+                file_uri = str(poll_info.get("uri") or file_uri)
+                state = str(poll_info.get("state") or state)
+            else:
+                break
+
+        if not file_uri or state == "FAILED":
+            raise ValueError(f"Gemini Files processing state={state} uri={file_uri}")
+        return resource_name, file_uri
+
+    @classmethod
+    async def _delete_uploaded_file(
+        cls, http: httpx.AsyncClient, gemini_api_key: str, resource_name: str
+    ) -> None:
+        if not resource_name:
+            return
+        try:
+            await http.delete(
+                f"{cls.FILES_BASE_URL}/{resource_name}",
+                params={"key": gemini_api_key},
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    async def _generate_with_parts(
+        cls,
+        http: httpx.AsyncClient,
+        gemini_api_key: str,
+        parts: List[Dict[str, Any]],
+        file_name: str,
+        drive_description: str,
+    ) -> Dict[str, Any]:
+        body = {
+            "contents": [{"parts": parts}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "temperature": 0.4,
+            },
+        }
+        last_err = ""
+        for model in cls.GEMINI_MODELS:
+            url = cls.GEMINI_ENDPOINT_TEMPLATE.format(model=model)
+            resp = await http.post(url, params={"key": gemini_api_key}, json=body)
+            if resp.status_code == 200:
+                data = resp.json()
+                text = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "{}")
+                )
+                parsed = cls._parse_json_text(text)
+                if isinstance(parsed, list) and parsed:
+                    parsed = parsed[0]
+                return cls._sanitize_ai_result(
+                    parsed if isinstance(parsed, dict) else {},
+                    file_name,
+                    drive_description,
+                )
+            last_err = f"{model} ({resp.status_code}): {resp.text[:160]}"
+            logger.warning("Gemini model %s returned %s for %s: %s", model, resp.status_code, file_name, resp.text[:160])
+            if resp.status_code not in (404, 429, 500, 502, 503, 504):
+                break
+        raise ValueError(f"All Gemini Video Vision models unavailable: {last_err}")
+
+    @classmethod
     async def analyze_drive_video(
         cls,
         file_name: str,
@@ -179,11 +297,19 @@ class VideoAIService:
         client: Optional[httpx.AsyncClient] = None,
     ) -> Dict[str, Any]:
         """
-        Inspects real MP4 video bytes via Gemini 2.5 Flash Vision when an API key is available
-        so numeric phone filenames still get rich product-specific viral hooks, bilingual Telugu+English
-        captions, hashtags, and an automatic first comment.
+        Inspects real MP4 video bytes via Gemini Flash Vision (inline <=12MB or Files API <=50MB)
+        so numeric phone filenames still get rich product-specific viral hooks, bilingual captions,
+        hashtags, and an automatic first comment.
         """
-        if not gemini_api_key or not video_bytes or len(video_bytes) > cls.MAX_INLINE_BYTES:
+        if not gemini_api_key or not video_bytes:
+            return cls.fallback_viral_copy(file_name, drive_description)
+        if len(video_bytes) > cls.MAX_FILES_API_BYTES:
+            logger.warning(
+                "Skipping Gemini Vision for %s (%d bytes exceeds %d limit)",
+                file_name,
+                len(video_bytes),
+                cls.MAX_FILES_API_BYTES,
+            )
             return cls.fallback_viral_copy(file_name, drive_description)
 
         prompt = (
@@ -207,56 +333,50 @@ class VideoAIService:
             "}"
         )
 
-        body = {
-            "contents": [
-                {
-                    "parts": [
-                        {
-                            "inline_data": {
-                                "mime_type": "video/mp4",
-                                "data": base64.b64encode(video_bytes).decode("ascii"),
-                            }
-                        },
-                        {"text": prompt},
-                    ]
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "temperature": 0.4,
-            },
-        }
-
         async def _call(http: httpx.AsyncClient) -> Dict[str, Any]:
-            last_err = ""
-            for model in cls.GEMINI_MODELS:
-                url = cls.GEMINI_ENDPOINT_TEMPLATE.format(model=model)
-                resp = await http.post(url, params={"key": gemini_api_key}, json=body)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    text = (
-                        data.get("candidates", [{}])[0]
-                        .get("content", {})
-                        .get("parts", [{}])[0]
-                        .get("text", "{}")
+            if len(video_bytes) <= cls.MAX_INLINE_BYTES:
+                inline_parts = [
+                    {
+                        "inline_data": {
+                            "mime_type": "video/mp4",
+                            "data": base64.b64encode(video_bytes).decode("ascii"),
+                        }
+                    },
+                    {"text": prompt},
+                ]
+                try:
+                    return await cls._generate_with_parts(
+                        http, gemini_api_key, inline_parts, file_name, drive_description
                     )
-                    parsed = json.loads(text)
-                    if isinstance(parsed, list) and parsed:
-                        parsed = parsed[0]
-                    return cls._sanitize_ai_result(
-                        parsed if isinstance(parsed, dict) else {},
-                        file_name,
-                        drive_description,
-                    )
-                last_err = f"{model} ({resp.status_code}): {resp.text[:160]}"
-                if resp.status_code not in (404, 429, 500, 502, 503, 504):
-                    break
-            raise ValueError(f"All Gemini Video Vision models unavailable: {last_err}")
+                except ValueError as inline_exc:
+                    if "(400)" not in str(inline_exc):
+                        raise
+
+            resource_name, file_uri = await cls._upload_via_files_api(
+                http, gemini_api_key, video_bytes, file_name
+            )
+            try:
+                file_parts = [
+                    {"file_data": {"mime_type": "video/mp4", "file_uri": file_uri}},
+                    {"text": prompt},
+                ]
+                return await cls._generate_with_parts(
+                    http, gemini_api_key, file_parts, file_name, drive_description
+                )
+            finally:
+                await cls._delete_uploaded_file(http, gemini_api_key, resource_name)
 
         try:
             if client is not None:
                 return await _call(client)
-            async with httpx.AsyncClient(timeout=60.0) as local_http:
+            timeout = httpx.Timeout(120.0, connect=15.0)
+            async with httpx.AsyncClient(timeout=timeout) as local_http:
                 return await _call(local_http)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Gemini Video Vision fell back to template copy for %s (%d bytes): %s",
+                file_name,
+                len(video_bytes),
+                exc,
+            )
             return cls.fallback_viral_copy(file_name, drive_description)

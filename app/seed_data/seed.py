@@ -648,33 +648,33 @@ async def seed_initial_data(db: AsyncSession):
         )
         db.add(profile)
 
-    # 2. SKUs
+    # 2. SKUs (single batch query instead of N round-trips on cold boot)
+    existing_skus = set((await db.execute(select(CatalogSKU.sku))).scalars().all())
     for item in INITIAL_SKUS:
-        s_stmt = select(CatalogSKU).where(CatalogSKU.sku == item["sku"])
-        s_res = await db.execute(s_stmt)
-        if not s_res.scalar_one_or_none():
+        if item["sku"] not in existing_skus:
             db.add(CatalogSKU(**item))
+            existing_skus.add(item["sku"])
 
     # 3. Service Areas
+    existing_areas = set((await db.execute(select(ServiceArea.area_name))).scalars().all())
     for sa in INITIAL_SERVICE_AREAS:
-        sa_stmt = select(ServiceArea).where(ServiceArea.area_name == sa["area_name"])
-        sa_res = await db.execute(sa_stmt)
-        if not sa_res.scalar_one_or_none():
+        if sa["area_name"] not in existing_areas:
             db.add(ServiceArea(**sa))
+            existing_areas.add(sa["area_name"])
 
     # 4. Keyword Targets
+    existing_kws = set((await db.execute(select(KeywordTarget.keyword))).scalars().all())
     for kw in INITIAL_KEYWORDS:
-        k_stmt = select(KeywordTarget).where(KeywordTarget.keyword == kw["keyword"])
-        k_res = await db.execute(k_stmt)
-        if not k_res.scalar_one_or_none():
+        if kw["keyword"] not in existing_kws:
             db.add(KeywordTarget(**kw))
+            existing_kws.add(kw["keyword"])
 
     # 5. Competitor Snapshots
+    existing_comps = set((await db.execute(select(CompetitorSnapshot.competitor_name))).scalars().all())
     for comp in INITIAL_COMPETITORS:
-        c_stmt = select(CompetitorSnapshot).where(CompetitorSnapshot.competitor_name == comp["competitor_name"])
-        c_res = await db.execute(c_stmt)
-        if not c_res.scalar_one_or_none():
+        if comp["competitor_name"] not in existing_comps:
             db.add(CompetitorSnapshot(**comp))
+            existing_comps.add(comp["competitor_name"])
 
     # 6. Automation Setting
     set_stmt = select(AutomationSetting).limit(1)

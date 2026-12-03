@@ -332,7 +332,7 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
                     continue
 
                 video_bytes: Optional[bytes] = None
-                if gemini_key and (fsize == 0 or fsize <= VideoAIService.MAX_INLINE_BYTES):
+                if gemini_key and (fsize == 0 or fsize <= VideoAIService.MAX_FILES_API_BYTES):
                     try:
                         dl = await client.get(
                             f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media",
@@ -706,11 +706,31 @@ async def run_autopilot_cycle(db: AsyncSession) -> Dict[str, Any]:
     published_items: List[Dict[str, Any]] = []
     errors: List[str] = []
     max_per_cycle = len(all_items) if auto_immediate else 1
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+
+    def _is_transient_recent_failure(status_val: Any, err_text: Optional[str], created_at: Optional[datetime.datetime]) -> bool:
+        if str(status_val or "").upper() != "FAILED" or not created_at:
+            return False
+        created_utc = created_at if created_at.tzinfo else created_at.replace(tzinfo=datetime.timezone.utc)
+        if (now_utc - created_utc).total_seconds() > 3600:
+            return False
+        lower_err = (err_text or "").lower()
+        permanent_markers = ("quota", "oauth", "expired", "revoked", "unauthorized", "permission", "code 190", "(190)")
+        return not any(m in lower_err for m in permanent_markers)
 
     for item in all_items:
-        needs_yt = "youtube" in runnable_targets and item.status == YouTubeQueueStatus.QUEUED
-        needs_ig = "instagram" in runnable_targets and (item.ig_status or "PENDING") == "PENDING"
-        needs_fb = "facebook" in runnable_targets and (item.fb_status or "PENDING") == "PENDING"
+        needs_yt = "youtube" in runnable_targets and (
+            item.status == YouTubeQueueStatus.QUEUED
+            or _is_transient_recent_failure(item.status.value if hasattr(item.status, "value") else item.status, None, item.created_at)
+        )
+        needs_ig = "instagram" in runnable_targets and (
+            (item.ig_status or "PENDING") == "PENDING"
+            or _is_transient_recent_failure(item.ig_status, item.ig_error, item.created_at)
+        )
+        needs_fb = "facebook" in runnable_targets and (
+            (item.fb_status or "PENDING") == "PENDING"
+            or _is_transient_recent_failure(item.fb_status, item.fb_error, item.created_at)
+        )
         if not (needs_yt or needs_ig or needs_fb):
             continue
 
