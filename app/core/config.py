@@ -40,6 +40,7 @@ class Settings(BaseSettings):
     # LLM Settings (Provider Independent: mock, ollama, gemini, openai)
     LLM_PROVIDER: str = "template_engine"  # template_engine, gemini, ollama, openai
     GEMINI_API_KEY: str = ""
+    GEMINI_API_BASE_URL: str = "https://generativelanguage.googleapis.com"
 
     # Google Places, Analytics & Search Console
     GOOGLE_PLACES_API_KEY: str = ""

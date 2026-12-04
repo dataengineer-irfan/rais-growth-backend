@@ -52,15 +52,29 @@ class VideoAIService:
         "https://generativelanguage.googleapis.com/v1beta/models/"
         "{model}:generateContent"
     )
-    FILES_UPLOAD_URL = "https://generativelanguage.googleapis.com/upload/v1beta/files"
-    FILES_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
     GEMINI_MODELS = (
-        "gemini-2.5-flash",
-        "gemini-flash-latest",
-        "gemini-2.5-flash-lite",
         "gemini-3-flash-preview",
         "gemini-3.1-flash-lite-preview",
+        "gemini-flash-latest",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
     )
+
+    @classmethod
+    def gemini_base_url(cls) -> str:
+        return (getattr(settings, "GEMINI_API_BASE_URL", "") or "https://generativelanguage.googleapis.com").rstrip("/")
+
+    @classmethod
+    def endpoint_url(cls, model: str) -> str:
+        return f"{cls.gemini_base_url()}/v1beta/models/{model}:generateContent"
+
+    @classmethod
+    def files_upload_url(cls) -> str:
+        return f"{cls.gemini_base_url()}/upload/v1beta/files"
+
+    @classmethod
+    def files_base_url(cls) -> str:
+        return f"{cls.gemini_base_url()}/v1beta"
     MAX_INLINE_BYTES = 12 * 1024 * 1024  # Safe under 20MB JSON payload after ~1.33x base64 expansion
     MAX_FILES_API_BYTES = 50 * 1024 * 1024  # Safe in-memory video ceiling via Gemini Files API
 
@@ -216,7 +230,7 @@ class VideoAIService:
     ) -> tuple[str, str]:
         """Uploads MP4 >12MB via Gemini Files API so large clips avoid the 20MB inline JSON ceiling."""
         upload_resp = await http.post(
-            cls.FILES_UPLOAD_URL,
+            cls.files_upload_url(),
             params={"key": gemini_api_key},
             headers={
                 "X-Goog-Upload-Protocol": "raw",
@@ -239,7 +253,7 @@ class VideoAIService:
             polls += 1
             await asyncio.sleep(1.0)
             poll_resp = await http.get(
-                f"{cls.FILES_BASE_URL}/{resource_name}",
+                f"{cls.files_base_url()}/{resource_name}",
                 params={"key": gemini_api_key},
             )
             if poll_resp.status_code == 200:
@@ -261,7 +275,7 @@ class VideoAIService:
             return
         try:
             await http.delete(
-                f"{cls.FILES_BASE_URL}/{resource_name}",
+                f"{cls.files_base_url()}/{resource_name}",
                 params={"key": gemini_api_key},
             )
         except Exception:
@@ -285,7 +299,7 @@ class VideoAIService:
         }
         last_err = ""
         for model in cls.GEMINI_MODELS:
-            url = cls.GEMINI_ENDPOINT_TEMPLATE.format(model=model)
+            url = cls.endpoint_url(model)
             resp = await http.post(url, params={"key": gemini_api_key}, json=body)
             if resp.status_code == 200:
                 data = resp.json()
