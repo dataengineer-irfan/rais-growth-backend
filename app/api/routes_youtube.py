@@ -421,12 +421,19 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
         )
 
     tag_list = [t.strip() for t in (item.tags or "").split(",") if t.strip()]
+    if all(t.lower() != "shorts" for t in tag_list):
+        tag_list.append("Shorts")
+    yt_desc = item.description or ""
+    if "#shorts" not in yt_desc.lower():
+        yt_desc = f"{yt_desc.rstrip()}\n\n#Shorts #Rayachoty #FrozenFoodWholesale"
     metadata = {
         "snippet": {
             "title": item.video_title[:100],
-            "description": item.description,
-            "tags": tag_list,
-            "categoryId": "22"
+            "description": yt_desc[:4900],
+            "tags": tag_list[:15],
+            "categoryId": "26",
+            "defaultLanguage": "te",
+            "defaultAudioLanguage": "te",
         },
         "status": {
             "privacyStatus": "public",
@@ -488,6 +495,30 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
         item.youtube_url = f"https://youtube.com/shorts/{yt_id}"
         await db.commit()
         await db.refresh(item)
+
+        # Best-effort YouTube first comment when youtube.force-ssl scope is granted
+        stg = (await db.execute(select(YouTubeDriveSetting).limit(1))).scalar_one_or_none()
+        if (not stg or stg.auto_first_comment is not False) and item.first_comment:
+            conn_row = (await db.execute(select(GoogleConnection).where(GoogleConnection.is_connected == True).limit(1))).scalar_one_or_none()
+            granted = (conn_row.scopes_granted or "") if conn_row else ""
+            if "youtube.force-ssl" in granted:
+                try:
+                    await client.post(
+                        "https://www.googleapis.com/youtube/v3/commentThreads",
+                        params={"part": "snippet"},
+                        headers={"Authorization": f"Bearer {token}"},
+                        json={
+                            "snippet": {
+                                "videoId": yt_id,
+                                "topLevelComment": {
+                                    "snippet": {"textOriginal": item.first_comment[:1900]}
+                                },
+                            }
+                        },
+                        timeout=15.0,
+                    )
+                except Exception:
+                    pass
 
         return YouTubePublishResult(
             status="SUCCESS",
