@@ -420,15 +420,17 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
             detail="Queued item has no authentic Google Drive file ID. Sync directly from Drive first."
         )
 
+    # YouTube Data API v3 rejects '<' and '>' (including ASCII '->') inside snippet title/description
+    yt_title = (item.video_title or "").replace("->", "—").replace("<", "").replace(">", "")[:100]
     tag_list = [t.strip() for t in (item.tags or "").split(",") if t.strip()]
     if all(t.lower() != "shorts" for t in tag_list):
         tag_list.append("Shorts")
-    yt_desc = item.description or ""
+    yt_desc = (item.description or "").replace("->", "—").replace("<", "").replace(">", "")
     if "#shorts" not in yt_desc.lower():
         yt_desc = f"{yt_desc.rstrip()}\n\n#Shorts #Rayachoty #FrozenFoodWholesale"
     metadata = {
         "snippet": {
-            "title": item.video_title[:100],
+            "title": yt_title,
             "description": yt_desc[:4900],
             "tags": tag_list[:15],
             "categoryId": "26",
@@ -462,6 +464,13 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
             content=json.dumps(metadata)
         )
         if init_resp.status_code not in (200, 201) or not init_resp.headers.get("Location"):
+            import logging
+            logging.getLogger("rais.youtube").warning(
+                "YouTube upload initiation rejected for item %s (%s): %s",
+                item.id,
+                init_resp.status_code,
+                init_resp.text[:300],
+            )
             item.status = YouTubeQueueStatus.FAILED
             await db.commit()
             raise HTTPException(

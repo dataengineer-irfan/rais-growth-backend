@@ -35,7 +35,7 @@ def build_default_first_comment(product_name: str, extra_tags: str = "") -> str:
     tag_line = f"{DEFAULT_HASHTAGS} {extra_tags}".strip()
     return (
         f"💬 Comment 'RATES' or tap 1-Tap Hub for Google Maps Pin & Today's Price List ({product_name}): {CONNECT_HUB_URL}\n"
-        f"📲 WhatsApp Same-Day Dispatch Orders: +91 {DEPOT_PHONE} -> https://wa.me/91{DEPOT_PHONE}\n"
+        f"📲 WhatsApp Same-Day Dispatch Orders: +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}\n"
         f"📍 Depot: RAIS Agencies, {DEPOT_ADDRESS}\n"
         f"🚚 Daily Supply Routes: {CORRIDORS}\n\n"
         f"{tag_line}"
@@ -146,7 +146,7 @@ class VideoAIService:
             f"{hook}\n\n"
             f"💬 Comment 'RATES' for today's wholesale margin sheet or tap 1-Tap Hub:\n"
             f"📍 Maps Location, Full Catalogue & Order Hub: {CONNECT_HUB_URL}\n"
-            f"📲 Wholesale Trade Orders (WhatsApp / Call): +91 {DEPOT_PHONE} -> https://wa.me/91{DEPOT_PHONE}?text=Hi+RAIS+Agencies,+send+wholesale+rates\n"
+            f"📲 Wholesale Trade Orders (WhatsApp / Call): +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}?text=Hi+RAIS+Agencies,+send+wholesale+rates\n"
             f"🏪 Depot: {DEPOT_ADDRESS}\n"
             f"🚚 Daily Supply Routes: {CORRIDORS}\n\n"
             f"{DEFAULT_HASHTAGS} {extra_tags}"
@@ -165,8 +165,9 @@ class VideoAIService:
 
     @classmethod
     def _scrub_b2c_home_copy(cls, text: str) -> str:
-        """Prevents algorithms from targeting household cooks instead of B2B cafes and kitchens."""
-        cleaned = re.sub(r"\bat\s+home!?", "for Cafes & Fast Food!", text, flags=re.IGNORECASE)
+        """Prevents home-cook phrasing and strips angle brackets disallowed in YouTube metadata."""
+        cleaned = text.replace("->", "—").replace("<", "").replace(">", "")
+        cleaned = re.sub(r"\bat\s+home!?", "for Cafes & Fast Food!", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bhome\s+part(?:y|ies)\b", "cafe & catering bulk orders", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"\bfor\s+(?:your\s+)?home\b", "for commercial kitchens", cleaned, flags=re.IGNORECASE)
         return re.sub(r"\s{2,}", " ", cleaned).strip() if "\n" not in cleaned else cleaned
@@ -181,7 +182,7 @@ class VideoAIService:
         if CONNECT_HUB_URL not in desc:
             desc += f"\n📍 Location Pin, 96-SKU Catalogue & Rate Hub: {CONNECT_HUB_URL}"
         if DEPOT_PHONE not in desc:
-            desc += f"\n📲 Wholesale Orders (WhatsApp): +91 {DEPOT_PHONE} -> https://wa.me/91{DEPOT_PHONE}"
+            desc += f"\n📲 Wholesale Orders (WhatsApp): +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}"
         if "rayachoty" not in desc.lower():
             desc += f"\n🏪 {DEPOT_ADDRESS}"
         if "#shorts" not in desc.lower():
