@@ -25,7 +25,7 @@ class Settings(BaseSettings):
     # Google Business Profile API Settings
     GOOGLE_CLIENT_ID: str = ""
     GOOGLE_CLIENT_SECRET: str = ""
-    GOOGLE_REDIRECT_URI: str = "https://rais-growth-backend-vdmt.onrender.com/api/v1/google/callback"
+    GOOGLE_REDIRECT_URI: str = "https://rais-growth-backend-us.onrender.com/api/v1/google/callback"
     GOOGLE_REFRESH_TOKEN: str = ""
     GOOGLE_SCOPES: str = "https://www.googleapis.com/auth/business.manage https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/youtube.upload"
     USE_MOCK_GBP: bool = True  # Automatically falls back to high-fidelity mock adapter when credentials are empty
@@ -35,7 +35,7 @@ class Settings(BaseSettings):
     META_PAGE_ID: str = ""
     META_IG_USER_ID: str = ""
     META_APP_SECRET: str = ""
-    BACKEND_PUBLIC_URL: str = "https://rais-growth-backend-vdmt.onrender.com"
+    BACKEND_PUBLIC_URL: str = "https://rais-growth-backend-us.onrender.com"
     
     # LLM Settings (Provider Independent: mock, ollama, gemini, openai)
     LLM_PROVIDER: str = "template_engine"  # template_engine, gemini, ollama, openai
@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     
     # CORS
     CORS_ORIGINS: List[str] = [
+        "https://rais-growth-backend-us.onrender.com",
         "https://rais-growth-backend-vdmt.onrender.com",
         "https://rais-growth-backend.onrender.com",
         "https://dataengineer-irfan.github.io",

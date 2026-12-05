@@ -2,7 +2,7 @@ services:
   - type: web
     name: rais-growth-backend
     runtime: python
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python -m compileall -q app
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     envVars:
       - key: PYTHON_VERSION
@@ -16,4 +16,4 @@ services:
       - key: FRONTEND_URL
         value: https://dataengineer-irfan.github.io/RAIS-AGENCIES
       - key: GOOGLE_REDIRECT_URI
-        value: https://rais-growth-backend-vdmt.onrender.com/api/v1/google/callback
+        value: https://rais-growth-backend-us.onrender.com/api/v1/google/callback

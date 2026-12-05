@@ -1,8 +1,8 @@
 name: Auto-Deploy Backend to Render
 
 on:
-  push:
-    branches: [ main ]
+  # Native Render Auto-Deploy (On Commit) is active on rais-growth-backend-us;
+  # keep workflow_dispatch only so old Singapore RENDER_DEPLOY_HOOK_URL isn't triggered on push.
   workflow_dispatch:
 
 jobs:

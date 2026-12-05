@@ -3,8 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
-from app.core.database import init_db, AsyncSessionLocal
-from app.seed_data.seed import seed_initial_data
+from app.core.database import AsyncSessionLocal
 
 from app.api.routes_business_info import router as business_info_router
 from app.api.routes_campaigns import router as campaigns_router
@@ -81,7 +80,8 @@ async def _bootstrap_db_and_workflows():
     """Run DB init/seed/recovery with retries in background so $PORT binds immediately on Render cold boot."""
     import logging
     import time
-    from app.core.database import finish_db_bootstrap
+    from app.core.database import finish_db_bootstrap, init_db
+    from app.seed_data.seed import seed_initial_data
     from app.services.automation_engine import automation_engine
 
     logger = logging.getLogger("rais.startup")
