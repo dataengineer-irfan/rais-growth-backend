@@ -27,8 +27,19 @@ from app.api.routes_ai import router as ai_router
 from app.api.routes_integrations import router as integrations_router
 
 
+def _is_ist_active_hours(now_utc=None) -> bool:
+    """Returns True during 07:00–22:59 IST so background Drive polling lets Neon sleep 8h overnight."""
+    from datetime import datetime, timedelta, timezone
+
+    utc_dt = now_utc or datetime.now(timezone.utc)
+    if utc_dt.tzinfo is None:
+        utc_dt = utc_dt.replace(tzinfo=timezone.utc)
+    ist_hour = (utc_dt + timedelta(hours=5, minutes=30)).hour
+    return 7 <= ist_hour < 23
+
+
 async def _drive_autopilot_loop():
-    """Hands-free watcher: scans Drive 15s after cold boot, then every 15 minutes (lets Neon auto-suspend between ticks)."""
+    """Hands-free watcher: scans Drive 15s after cold boot, then every 15m during 7AM-11PM IST (lets Neon sleep overnight even when Render runs 24/7)."""
     import logging
     from app.core.database import wait_for_db_ready
     from app.services.automation_engine import automation_engine
@@ -39,7 +50,10 @@ async def _drive_autopilot_loop():
         try:
             await wait_for_db_ready()
             await asyncio.sleep(15 if first_cycle else 900)
+            was_first = first_cycle
             first_cycle = False
+            if not was_first and not _is_ist_active_hours():
+                continue
             async with AsyncSessionLocal() as session:
                 await _run_autopilot_locked(session)
                 await automation_engine.run_due_scheduled_workflows(session)
