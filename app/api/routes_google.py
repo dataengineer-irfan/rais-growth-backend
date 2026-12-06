@@ -15,16 +15,42 @@ router = APIRouter(prefix="/google", tags=["Google Business Profile API"])
 @router.get("/authorize", response_model=GoogleAuthorizeResponse, dependencies=[Depends(require_admin)])
 async def get_authorization_url(
     include_youtube: bool = Query(False, description="Include Google Drive and YouTube upload OAuth scopes"),
+    include_analytics: bool = Query(False, description="Include GA4 and Search Console readonly OAuth scopes"),
     db: AsyncSession = Depends(get_db)
 ):
     """
     Generates official Google OAuth 2.0 authorization URL with cryptographically secure state.
-    Scopes cover Google Business Profile management, plus optional Google Drive & YouTube upload.
+    Scopes cover Google Business Profile management, plus optional Google Drive, YouTube, GA4 & Search Console.
     """
     try:
-        return await gbp_service.generate_authorization_url(db=db, include_youtube=include_youtube)
+        return await gbp_service.generate_authorization_url(
+            db=db,
+            include_youtube=include_youtube,
+            include_analytics=include_analytics,
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.delete("/disconnect")
+async def disconnect_google(
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Disconnects Google OAuth tokens cleanly from the database."""
+    from sqlalchemy import select
+    from app.core.audit import log_audit
+    from app.models.entities import GoogleConnection
+
+    rows = (await db.execute(select(GoogleConnection))).scalars().all()
+    for c in rows:
+        c.is_connected = False
+        c.encrypted_access_token = None
+        c.encrypted_refresh_token = None
+        c.token_expiry = None
+    await db.commit()
+    await log_audit(db=db, action="GOOGLE_OAUTH_DISCONNECTED", resource_type="GOOGLE", actor=admin_user)
+    return {"status": "DISCONNECTED", "connected": False}
 
 @router.get("/callback")
 @router.get("/oauth2callback", include_in_schema=False)

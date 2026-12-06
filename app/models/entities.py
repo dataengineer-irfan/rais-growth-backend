@@ -305,7 +305,7 @@ class MediaAsset(Base):
     id = Column(Integer, primary_key=True)
     title = Column(String(200), nullable=False)
     filename = Column(String(255), nullable=False)
-    file_path = Column(String(500), nullable=False)
+    file_path = Column(Text, nullable=False)
     category = Column(String(100), default="Snacks")
     caption = Column(Text, nullable=True)
     media_type = Column(String(30), default="image")  # image, video, thumbnail, brand
@@ -331,6 +331,7 @@ class AutomationSetting(Base):
     auto_generate_drafts = Column(Boolean, default=True)
     require_explicit_campaign_approval = Column(Boolean, default=True)
     require_explicit_review_approval = Column(Boolean, default=True)
+    ga4_property_id = Column(String(64), nullable=True)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
 # ==================== YouTube & Google Drive Automation ====================
@@ -405,6 +406,7 @@ class AdminAccount(Base):
     id = Column(Integer, primary_key=True)
     username = Column(String(100), unique=True, nullable=False, default="admin")
     hashed_passkey = Column(String(255), nullable=False)
+    token_version = Column(Integer, default=1, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
 
@@ -593,6 +595,7 @@ class CustomerEnquiry(Base):
     product_sku = Column(String(60), nullable=True)
     product_name = Column(String(200), nullable=True)
     quantity_text = Column(String(120), nullable=True)
+    line_items_json = Column(Text, nullable=True)
     notes = Column(Text, nullable=True)
     status = Column(String(40), default="NEW", index=True)  # NEW, QUOTED, FOLLOW_UP, CONVERTED, CLOSED
     assigned_owner = Column(String(100), default="Depot Sales Lead")
@@ -672,4 +675,51 @@ class AIGenerationLog(Base):
     prompt_summary = Column(String(300), nullable=True)
     output_preview = Column(Text, nullable=True)
     fallback_used = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)
+
+
+# ==================== Persistent SEO FAQ, Worker Heartbeat & Meta Webhooks ====================
+
+class SeoQnAEntry(Base):
+    __tablename__ = "seo_qna_entries"
+
+    id = Column(Integer, primary_key=True)
+    question = Column(Text, nullable=False)
+    answer = Column(Text, nullable=False)
+    category = Column(String(100), default="General")
+    target_keywords_json = Column(Text, default="[]")
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class WorkerHeartbeat(Base):
+    __tablename__ = "worker_heartbeats"
+
+    id = Column(Integer, primary_key=True)
+    worker_name = Column(String(80), unique=True, index=True, nullable=False)
+    status = Column(String(40), default="IDLE")  # IDLE, RUNNING, OK, HALTED, ERROR
+    last_started_at = Column(DateTime(timezone=True), nullable=True)
+    last_finished_at = Column(DateTime(timezone=True), nullable=True)
+    last_summary_json = Column(Text, nullable=True)
+    last_error = Column(Text, nullable=True)
+    updated_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class MetaWebhookEvent(Base):
+    __tablename__ = "meta_webhook_events"
+
+    id = Column(Integer, primary_key=True)
+    external_event_id = Column(String(150), unique=True, index=True, nullable=False)
+    platform = Column(String(30), default="instagram", index=True)  # instagram, facebook
+    event_type = Column(String(40), default="comment")  # comment, dm, message
+    sender_id = Column(String(120), nullable=True)
+    sender_username = Column(String(150), nullable=True)
+    media_id = Column(String(120), nullable=True)
+    message_text = Column(Text, nullable=False)
+    reply_sent = Column(Boolean, default=False)
+    reply_text = Column(Text, nullable=True)
+    reply_error = Column(Text, nullable=True)
+    lead_id = Column(Integer, ForeignKey("b2b_leads.id"), nullable=True)
+    enquiry_id = Column(Integer, ForeignKey("customer_enquiries.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), index=True)

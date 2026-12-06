@@ -1,7 +1,9 @@
+import json
+import os
 from datetime import datetime, timezone, timedelta
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
+from sqlalchemy import select, func
 from app.core.config import settings
 from app.core.security import decrypt_token, encrypt_token
 from app.models.entities import (
@@ -648,11 +650,29 @@ async def seed_initial_data(db: AsyncSession):
         )
         db.add(profile)
 
-    # 2. SKUs (single batch query instead of N round-trips on cold boot)
-    existing_skus = set((await db.execute(select(CatalogSKU.sku))).scalars().all())
+    # 2. SKUs: tag legacy aliases cleanly & seed canonical 100-SKU storefront master catalog
+    legacy_sku_codes = {item["sku"] for item in INITIAL_SKUS}
+    existing_skus_rows = (await db.execute(select(CatalogSKU))).scalars().all()
+    existing_skus = set()
+    for row in existing_skus_rows:
+        existing_skus.add(row.sku)
+        if row.sku in legacy_sku_codes and row.source == "RAIS Master Catalog":
+            row.source = "RAIS Legacy Alias"
+
+    master_path = os.path.join(os.path.dirname(__file__), "master_catalog_100.json")
+    master_skus = []
+    if os.path.exists(master_path):
+        with open(master_path, "r", encoding="utf-8") as mf:
+            master_skus = json.load(mf)
+
+    for m_item in master_skus:
+        if m_item["sku"] not in existing_skus:
+            db.add(CatalogSKU(**m_item))
+            existing_skus.add(m_item["sku"])
+
     for item in INITIAL_SKUS:
         if item["sku"] not in existing_skus:
-            db.add(CatalogSKU(**item))
+            db.add(CatalogSKU(**{**item, "source": "RAIS Legacy Alias"}))
             existing_skus.add(item["sku"])
 
     # 3. Service Areas
@@ -662,12 +682,11 @@ async def seed_initial_data(db: AsyncSession):
             db.add(ServiceArea(**sa))
             existing_areas.add(sa["area_name"])
 
-    # 4. Keyword Targets
-    existing_kws = set((await db.execute(select(KeywordTarget.keyword))).scalars().all())
-    for kw in INITIAL_KEYWORDS:
-        if kw["keyword"] not in existing_kws:
+    # 4. Keyword Targets (seed only when table is empty so deletions persist)
+    kw_count = (await db.execute(select(func.count(KeywordTarget.id)))).scalar() or 0
+    if kw_count == 0:
+        for kw in INITIAL_KEYWORDS:
             db.add(KeywordTarget(**kw))
-            existing_kws.add(kw["keyword"])
 
     # 5. Competitor Snapshots
     existing_comps = set((await db.execute(select(CompetitorSnapshot.competitor_name))).scalars().all())

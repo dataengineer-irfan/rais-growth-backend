@@ -56,16 +56,23 @@ class CatalogSKUBase(BaseModel):
     is_commercial_focus: bool = False
     description: Optional[str] = None
     verification_status: VerificationStatus = VerificationStatus.VERIFIED
+    selling_price: Optional[float] = None
+    price_unit: Optional[str] = None
+    stock_quantity: Optional[int] = None
 
 class CatalogSKUUpdate(BaseModel):
     name: Optional[str] = None
     brand: Optional[str] = None
     category: Optional[str] = None
     pack_size: Optional[str] = None
+    hsn_code: Optional[str] = None
     in_stock: Optional[bool] = None
     is_commercial_focus: Optional[bool] = None
     description: Optional[str] = None
     verification_status: Optional[VerificationStatus] = None
+    selling_price: Optional[float] = None
+    price_unit: Optional[str] = None
+    stock_quantity: Optional[int] = None
 
 class CatalogSKURead(CatalogSKUBase):
     id: int
@@ -197,6 +204,16 @@ class CompetitorSnapshotCreate(BaseModel):
     website_url: Optional[str] = None
     source: str = "Manual Field Observation"
 
+class CompetitorSnapshotUpdate(BaseModel):
+    competitor_name: Optional[str] = None
+    location_area: Optional[str] = None
+    public_category: Optional[str] = None
+    rating: Optional[float] = None
+    review_count: Optional[int] = None
+    notes: Optional[str] = None
+    website_url: Optional[str] = None
+    source: Optional[str] = None
+
 class CompetitorSnapshotRead(BaseModel):
     id: int
     competitor_name: str
@@ -225,17 +242,32 @@ class B2BLeadCreate(BaseModel):
     product_interest: Optional[str] = None
     lead_source: str = "Google Business Profile"
     notes: Optional[str] = None
+    items: Optional[List[Dict[str, Any]]] = None
+    channel: Optional[str] = None
 
 class B2BLeadUpdate(BaseModel):
-    status: LeadStatus
+    status: Optional[LeadStatus] = None
+    business_name: Optional[str] = None
+    phone: Optional[str] = None
+    business_type: Optional[str] = None
+    location: Optional[str] = None
+    lead_source: Optional[str] = None
     notes: Optional[str] = None
     contact_person: Optional[str] = None
     product_interest: Optional[str] = None
     assigned_owner: Optional[str] = None
     next_followup_at: Optional[datetime] = None
 
-class B2BLeadRead(B2BLeadCreate):
+class B2BLeadRead(BaseModel):
     id: int
+    business_name: str
+    contact_person: Optional[str] = None
+    phone: str
+    business_type: str = "Cafe"
+    location: str = "Rayachoty"
+    product_interest: Optional[str] = None
+    lead_source: str = "Google Business Profile"
+    notes: Optional[str] = None
     status: LeadStatus
     assigned_owner: Optional[str] = None
     lead_score: Optional[int] = 50
@@ -253,6 +285,10 @@ class AutomationSettingUpdate(BaseModel):
     emergency_kill_switch: Optional[bool] = None
     posting_frequency_days: Optional[str] = None
     preferred_post_time: Optional[str] = None
+    auto_generate_drafts: Optional[bool] = None
+    require_explicit_campaign_approval: Optional[bool] = None
+    require_explicit_review_approval: Optional[bool] = None
+    ga4_property_id: Optional[str] = None
 
 class AutomationSettingRead(BaseModel):
     id: int
@@ -263,6 +299,7 @@ class AutomationSettingRead(BaseModel):
     auto_generate_drafts: bool
     require_explicit_campaign_approval: bool
     require_explicit_review_approval: bool
+    ga4_property_id: Optional[str] = None
     updated_at: Optional[datetime] = None
 
     model_config = ConfigDict(from_attributes=True)

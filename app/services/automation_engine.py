@@ -110,6 +110,20 @@ DEFAULT_WORKFLOWS = [
         "approval_required": False,
         "schedule_cron": "0 9 * * 1",
     },
+    {
+        "slug": "inactive-buyer-reorder-alert",
+        "name": "Buyer Inactivity (>14d) Re-Order Nudge",
+        "description": "Prepares a re-order check-in draft and admin approval when converted B2B cafes go 14+ days without contact.",
+        "trigger_type": "customer_inactivity",
+        "conditions": [],
+        "actions": [
+            {"type": "prepare_whatsapp_draft", "name": "Draft Re-Order Check-In Message"},
+            {"type": "create_followup_task", "name": "Schedule Sales Call Reminder", "hours": 12},
+            {"type": "require_approval", "name": "Approve Before Sending Re-Order Message"},
+        ],
+        "approval_required": True,
+        "schedule_cron": None,
+    },
 ]
 
 
@@ -338,6 +352,8 @@ class AutomationEngine:
             await db.commit()
 
         actions = json.loads(workflow.actions_json or "[]")
+        if workflow.approval_required and not any(isinstance(a, dict) and a.get("type") == "require_approval" for a in actions):
+            actions = [*actions, {"type": "require_approval", "name": "Await Admin Approval"}]
         outputs: Dict[str, Any] = json.loads(ex.output_json or "{}")
         current_step: Optional[WorkflowExecutionStep] = None
 
@@ -473,6 +489,7 @@ class AutomationEngine:
             return {"draft_message": draft}
 
         if action_type == "generate_ai_content":
+            from app.models.entities import Campaign, CampaignPost, PostStatus, VerificationStatus
             from app.services.ai_content_engine import ai_content_engine
 
             sku_code = payload.get("sku")
@@ -486,10 +503,36 @@ class AutomationEngine:
                 target_sku=sku_code,
                 language_mode="bilingual",
             )
+            val_report = res.get("validation_report") or {}
+            headline = (res.get("headline") or theme)[:250]
+            content_en = res.get("content_english") or ""
+            saved_post_id = None
+            if content_en:
+                camp = (await db.execute(select(Campaign).order_by(Campaign.id.asc()).limit(1))).scalar_one_or_none()
+                if not camp:
+                    camp = Campaign(title="Automated AI Drafts", objective="Stock & Product Alerts", status=PostStatus.DRAFT)
+                    db.add(camp)
+                    await db.flush()
+                post = CampaignPost(
+                    campaign_id=camp.id,
+                    headline=headline,
+                    content_english=content_en,
+                    content_telugu=res.get("content_telugu"),
+                    call_to_action=res.get("call_to_action") or "CALL_NOW",
+                    target_product_sku=sku_code,
+                    status=PostStatus.DRAFT,
+                    verification_status=VerificationStatus.VERIFIED if val_report.get("is_valid") else VerificationStatus.UNVERIFIED_DRAFT,
+                    validation_flags=json.dumps(val_report.get("errors") or []),
+                )
+                db.add(post)
+                await db.commit()
+                await db.refresh(post)
+                saved_post_id = post.id
             return {
                 "generation_engine": res.get("generation_engine"),
-                "headline": res.get("content", {}).get("headline"),
-                "passed_validation": res.get("validation_report", {}).get("is_valid"),
+                "headline": headline,
+                "passed_validation": val_report.get("is_valid"),
+                "draft_post_id": saved_post_id,
             }
 
         if action_type == "send_whatsapp_template":
@@ -529,12 +572,48 @@ class AutomationEngine:
             return {"synced_reviews": count}
 
         if action_type == "run_seo_competitor_check":
+            import re
+            import httpx
             from app.models.entities import CompetitorSnapshot
+            from app.api.routes_seo import get_profile_audit
+
+            audit_res = await get_profile_audit(db=db)
             comps = list((await db.execute(select(CompetitorSnapshot))).scalars().all())
-            return {"competitors_monitored": len(comps), "checked_at": datetime.now(timezone.utc).isoformat()}
+            sites_checked = 0
+            sites_updated = 0
+            now_dt = datetime.now(timezone.utc)
+            async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+                for comp in comps:
+                    if not comp.website_url or sites_checked >= 5:
+                        continue
+                    sites_checked += 1
+                    try:
+                        resp = await client.get(comp.website_url, headers={"User-Agent": "RAIS-Growth-Monitor/1.0"})
+                        m = re.search(r"<title>(.*?)</title>", resp.text, re.IGNORECASE | re.DOTALL)
+                        title = m.group(1).strip()[:200] if m else f"HTTP {resp.status_code}"
+                        history = json.loads(comp.change_history_json or "[]")
+                        if comp.public_offers != title:
+                            history.append({"checked_at": now_dt.isoformat(), "observed": title})
+                            comp.public_offers = title
+                            comp.change_history_json = json.dumps(history[-15:])
+                            sites_updated += 1
+                        comp.confidence = "PUBLIC_HTTP_VERIFIED"
+                        comp.last_checked_at = now_dt
+                    except Exception:
+                        comp.last_checked_at = now_dt
+            await db.commit()
+            return {
+                "seo_completeness_score": audit_res.get("completeness_score"),
+                "competitors_monitored": len(comps),
+                "websites_checked": sites_checked,
+                "changes_detected": sites_updated,
+                "checked_at": now_dt.isoformat(),
+            }
 
         if action_type == "delay_wait":
-            return {"wait_hours": action_cfg.get("hours", 24), "recorded": True}
+            hours = int(action_cfg.get("hours", 24))
+            resume_after = datetime.now(timezone.utc) + timedelta(hours=hours)
+            return {"wait_hours": hours, "resume_after": resume_after.isoformat(), "scheduled_wait": True}
 
         # Default: notify_admin
         await log_audit(

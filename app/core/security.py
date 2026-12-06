@@ -8,8 +8,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 import bcrypt
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
+from app.core.database import get_db
+from app.models.entities import AdminAccount
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -72,8 +76,9 @@ def decode_access_token(token: str) -> Optional[dict]:
 
 async def require_admin(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+    db: AsyncSession = Depends(get_db),
 ) -> str:
-    """FastAPI dependency enforcing authenticated admin JWT Bearer session."""
+    """FastAPI dependency enforcing authenticated admin JWT Bearer session & token_version check."""
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -87,6 +92,15 @@ async def require_admin(
             detail="Invalid or expired admin session token.",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    token_ver = payload.get("tv")
+    if token_ver is not None:
+        acc = (await db.execute(select(AdminAccount).where(AdminAccount.username == "admin"))).scalar_one_or_none()
+        if acc and (acc.token_version or 1) != int(token_ver):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Session expired after passkey rotation. Please sign in again.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
     return str(payload["sub"])
 
 

@@ -37,9 +37,41 @@ def _is_ist_active_hours(now_utc=None) -> bool:
     return 7 <= ist_hour < 23
 
 
+async def _record_worker_heartbeat(
+    session,
+    status: str,
+    started_at=None,
+    finished_at=None,
+    summary=None,
+    error: str = None,
+):
+    import json
+    from datetime import datetime, timezone
+    from sqlalchemy import select
+    from app.models.entities import WorkerHeartbeat
+
+    hb = (
+        await session.execute(select(WorkerHeartbeat).where(WorkerHeartbeat.worker_name == "drive_autopilot"))
+    ).scalar_one_or_none()
+    if not hb:
+        hb = WorkerHeartbeat(worker_name="drive_autopilot")
+        session.add(hb)
+    hb.status = status
+    if started_at is not None:
+        hb.last_started_at = started_at
+    if finished_at is not None:
+        hb.last_finished_at = finished_at
+    if summary is not None:
+        hb.last_summary_json = json.dumps(summary)[:4000]
+    hb.last_error = error[:1000] if error else None
+    hb.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+
+
 async def _drive_autopilot_loop():
     """Hands-free watcher: scans Drive 15s after cold boot, then every 15m during 7AM-11PM IST (lets Neon sleep overnight even when Render runs 24/7)."""
     import logging
+    from datetime import datetime, timezone
     from app.core.database import wait_for_db_ready
     from app.services.automation_engine import automation_engine
 
@@ -52,15 +84,40 @@ async def _drive_autopilot_loop():
             was_first = first_cycle
             first_cycle = False
             if not was_first and not _is_ist_active_hours():
+                async with AsyncSessionLocal() as session:
+                    await _record_worker_heartbeat(session, status="IDLE", summary={"reason": "overnight_ist_quiet_hours"})
                 continue
+            started = datetime.now(timezone.utc)
             async with AsyncSessionLocal() as session:
-                await _run_autopilot_locked(session)
-                await automation_engine.run_due_scheduled_workflows(session)
+                await _record_worker_heartbeat(session, status="RUNNING", started_at=started)
+                res = await _run_autopilot_locked(session)
+                due_runs = await automation_engine.run_due_scheduled_workflows(session)
+                fin_status = "HALTED" if (res or {}).get("status") == "HALTED" else "OK"
+                await _record_worker_heartbeat(
+                    session,
+                    status=fin_status,
+                    finished_at=datetime.now(timezone.utc),
+                    summary={
+                        "autopilot_status": (res or {}).get("status"),
+                        "new_videos": (res or {}).get("new_videos_found", 0),
+                        "scheduled_workflows_run": len(due_runs or []),
+                    },
+                )
         except asyncio.CancelledError:
             break
-        except Exception:
+        except Exception as exc:
             first_cycle = False
             logger.exception("[Auto-Pilot] Background Drive/workflow cycle failed")
+            try:
+                async with AsyncSessionLocal() as err_session:
+                    await _record_worker_heartbeat(
+                        err_session,
+                        status="ERROR",
+                        finished_at=datetime.now(timezone.utc),
+                        error=str(exc),
+                    )
+            except Exception:
+                pass
 
 
 def _ensure_rais_logging() -> None:

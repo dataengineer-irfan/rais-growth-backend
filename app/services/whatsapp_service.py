@@ -140,6 +140,7 @@ class WhatsAppService:
         body: str,
         lead_id: Optional[int] = None,
         template_name: Optional[str] = None,
+        template_params: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         norm_phone = _normalize_phone(phone)
         if not norm_phone:
@@ -191,8 +192,17 @@ class WhatsAppService:
                 if tpl["name"] == template_name:
                     tpl_lang = tpl["language"]
                     break
+            tpl_obj: Dict[str, Any] = {"name": template_name, "language": {"code": tpl_lang}}
+            params = template_params if template_params else ([lead.business_name] if lead and lead.business_name else [])
+            if params:
+                tpl_obj["components"] = [
+                    {
+                        "type": "body",
+                        "parameters": [{"type": "text", "text": str(p)[:200]} for p in params],
+                    }
+                ]
             payload["type"] = "template"
-            payload["template"] = {"name": template_name, "language": {"code": tpl_lang}}
+            payload["template"] = tpl_obj
         else:
             payload["type"] = "text"
             payload["text"] = {"body": body}

@@ -1,7 +1,7 @@
 import csv
 import io
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, Field
@@ -41,6 +41,7 @@ class EnquiryCreatePayload(BaseModel):
     quantity_text: Optional[str] = None
     notes: Optional[str] = None
     linked_order_ref: Optional[str] = None
+    items: Optional[List[Dict[str, Any]]] = None
 
 
 class BulkLeadItem(BaseModel):
@@ -205,6 +206,7 @@ async def list_enquiries(db: AsyncSession = Depends(get_db)):
             "product_sku": e.product_sku,
             "product_name": e.product_name,
             "quantity_text": e.quantity_text,
+            "line_items": json.loads(e.line_items_json) if e.line_items_json else [],
             "notes": e.notes,
             "status": e.status,
             "assigned_owner": e.assigned_owner,
@@ -241,6 +243,7 @@ async def create_enquiry(body: EnquiryCreatePayload, db: AsyncSession = Depends(
         product_sku=sku_obj.sku if sku_obj else body.product_sku,
         product_name=sku_obj.name if sku_obj else None,
         quantity_text=body.quantity_text,
+        line_items_json=json.dumps(body.items) if body.items else None,
         notes=body.notes,
         linked_order_ref=body.linked_order_ref,
         status="NEW",
@@ -271,14 +274,54 @@ async def build_verified_quotation(
     admin_user: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Builds a quotation strictly from verified CatalogSKU data. Never invents prices."""
+    """Builds a structured multi-SKU quotation & WhatsApp share draft strictly from CatalogSKU. Never invents prices."""
+    import urllib.parse
+
     enq = (await db.execute(select(CustomerEnquiry).where(CustomerEnquiry.id == enquiry_id))).scalar_one_or_none()
     if not enq:
         raise HTTPException(status_code=404, detail="Enquiry not found")
 
-    sku_obj = None
-    if enq.product_sku:
-        sku_obj = (await db.execute(select(CatalogSKU).where(CatalogSKU.sku == enq.product_sku))).scalar_one_or_none()
+    raw_items = json.loads(enq.line_items_json) if enq.line_items_json else []
+    if not raw_items and enq.product_sku:
+        raw_items = [{"sku": enq.product_sku, "name": enq.product_name, "qty": enq.quantity_text or 1}]
+
+    resolved_items: List[Dict[str, Any]] = []
+    for item in raw_items:
+        code = item.get("sku")
+        sku_row = (await db.execute(select(CatalogSKU).where(CatalogSKU.sku == code))).scalar_one_or_none() if code else None
+        resolved_items.append({
+            "sku": sku_row.sku if sku_row else code,
+            "name": sku_row.name if sku_row else (item.get("name") or "Catalog Item"),
+            "brand": sku_row.brand if sku_row else item.get("brand"),
+            "pack_size": sku_row.pack_size if sku_row else (item.get("pack") or "Standard Pack"),
+            "qty": item.get("qty") or 1,
+            "in_stock": bool(sku_row.in_stock) if sku_row else None,
+            "verified_selling_price": sku_row.selling_price if (sku_row and sku_row.selling_price is not None) else None,
+            "price_unit": sku_row.price_unit if sku_row else None,
+        })
+
+    sku_obj = (
+        await db.execute(select(CatalogSKU).where(CatalogSKU.sku == enq.product_sku))
+    ).scalar_one_or_none() if enq.product_sku else None
+
+    lines = [
+        f"*WHOLESALE QUOTATION DRAFT — RAIS AGENCIES RAYACHOTY (516269)*",
+        f"Buyer: {enq.customer_name} ({enq.phone})",
+        "──────────────────",
+    ]
+    for idx, r_it in enumerate(resolved_items, 1):
+        stock_txt = "In Stock (-18°C)" if r_it["in_stock"] is True else ("Out of Stock" if r_it["in_stock"] is False else "Check Depot")
+        rate_txt = f" | Trade Rate: ₹{r_it['verified_selling_price']}/{r_it['price_unit'] or r_it['pack_size']}" if r_it["verified_selling_price"] is not None else " | Rate: Confirmed on call/WhatsApp"
+        lines.append(f"{idx}. {r_it['name']} ({r_it['pack_size']}) × {r_it['qty']} — {stock_txt}{rate_txt}")
+    lines.extend([
+        "──────────────────",
+        "RAIS Agencies · Beside Indel Money Bank, Sundupalli Road, Rayachoty (516269)",
+        "Wholesale Desk: +91 9347453135",
+    ])
+    wa_text = "\n".join(lines)
+    digits = "".join(c for c in (enq.phone or "") if c.isdigit())[-10:]
+    wa_phone = f"91{digits}" if len(digits) == 10 else "919347453135"
+    wa_url = f"https://wa.me/{wa_phone}?text={urllib.parse.quote(wa_text)}"
 
     quotation = {
         "enquiry_id": enq.id,
@@ -294,6 +337,9 @@ async def build_verified_quotation(
             if (sku_obj and sku_obj.selling_price is not None)
             else "Verified trade price not stored in SKU record — confirm manually via 9347453135 before sending."
         ),
+        "line_items": resolved_items,
+        "whatsapp_quote_text": wa_text,
+        "whatsapp_url": wa_url,
         "requires_confirmation": True,
         "prepared_by": admin_user,
         "prepared_at": datetime.now(timezone.utc).isoformat(),
@@ -330,3 +376,54 @@ async def confirm_and_record_enquiry_interaction(
         )
     await db.commit()
     return {"id": enq.id, "status": enq.status, "confirmed_by": enq.confirmed_by}
+
+
+@router.get("/inactive-buyers")
+async def list_inactive_buyers(days: int = 14, db: AsyncSession = Depends(get_db)):
+    """Lists CONVERTED or QUOTED B2B accounts with no logged interaction in the last N days (re-order alert)."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 365)))
+    rows = (await db.execute(select(B2BLead).order_by(desc(B2BLead.created_at)))).scalars().all()
+    inactive = []
+    for l in rows:
+        if l.status not in (LeadStatus.CONVERTED, LeadStatus.QUOTED):
+            continue
+        ref_dt = l.last_interaction_at or l.updated_at or l.created_at
+        if ref_dt and ref_dt.tzinfo is None:
+            ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+        if not ref_dt or ref_dt <= cutoff:
+            days_idle = max(days, int((datetime.now(timezone.utc) - ref_dt).days)) if ref_dt else days
+            inactive.append({
+                "id": l.id,
+                "business_name": l.business_name,
+                "contact_person": l.contact_person,
+                "phone": l.phone,
+                "location": l.location,
+                "status": l.status.value,
+                "product_interest": l.product_interest,
+                "days_since_interaction": days_idle,
+                "last_interaction_at": ref_dt.isoformat() if ref_dt else None,
+            })
+    return {"days_threshold": days, "count": len(inactive), "buyers": inactive}
+
+
+@router.post("/check-inactive-buyers")
+async def trigger_inactive_buyer_alerts(days: int = 14, db: AsyncSession = Depends(get_db)):
+    """Runs inactive buyer detection and fires customer_inactivity workflows safely with daily idempotency."""
+    res = await list_inactive_buyers(days=days, db=db)
+    today_str = datetime.now(timezone.utc).date().isoformat()
+    triggered = 0
+    for b in res["buyers"][:20]:
+        runs = await automation_engine.trigger_event(
+            db=db,
+            trigger_type="customer_inactivity",
+            payload={
+                "lead_id": b["id"],
+                "business_name": b["business_name"],
+                "phone": b["phone"],
+                "product_interest": b["product_interest"] or "Wholesale Re-Order Check-In",
+                "days_inactive": b["days_since_interaction"],
+            },
+            idempotency_key=f"inactive-{b['id']}-{today_str}",
+        )
+        triggered += len(runs)
+    return {"days_threshold": days, "inactive_count": res["count"], "workflows_triggered": triggered, "buyers": res["buyers"]}

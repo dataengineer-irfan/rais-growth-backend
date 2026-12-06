@@ -11,10 +11,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.routes_youtube import download_drive_video_bytes
+from app.core.audit import log_audit
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import require_admin
-from app.models.entities import YouTubeQueueItem
+from app.models.entities import B2BLead, CustomerEnquiry, MetaWebhookEvent, YouTubeQueueItem
 from app.schemas.schemas import (
     MetaConnectRequest,
     MetaPublishRequest,
@@ -22,6 +23,7 @@ from app.schemas.schemas import (
     YouTubeQueueItemRead,
 )
 from app.services.meta_service import MetaService
+from app.services.scheduler_service import SchedulerService
 
 router = APIRouter(prefix="/meta", tags=["Meta Graph API (Instagram & Facebook)"])
 
@@ -209,16 +211,20 @@ async def stream_drive_video_for_meta(
     )
 
 
-@router.post("/publish-item/{item_id}", dependencies=[Depends(require_admin)])
+@router.post("/publish-item/{item_id}")
 async def publish_drive_item_to_meta(
     item_id: int,
     payload: Optional[MetaPublishRequest] = Body(default=None),
+    admin_user: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Publishes a synced Google Drive video item directly to Instagram Reels and/or Facebook Page
     using real Meta Graph API v21.0 endpoints.
     """
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="Meta IG/FB video publish", actor=admin_user, resource_type="YOUTUBE_QUEUE", resource_id=str(item_id)
+    )
     item = (
         await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.id == item_id))
     ).scalar_one_or_none()
@@ -274,3 +280,242 @@ async def get_meta_setup_guide():
             ],
         },
     }
+
+
+@router.get("/webhook")
+async def verify_meta_webhook(
+    hub_mode: Optional[str] = Query(default=None, alias="hub.mode"),
+    hub_verify_token: Optional[str] = Query(default=None, alias="hub.verify_token"),
+    hub_challenge: Optional[str] = Query(default=None, alias="hub.challenge"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Verifies Meta Graph Webhooks for Instagram Comments & Messenger DMs."""
+    from app.services.whatsapp_service import whatsapp_service
+    creds = await whatsapp_service.get_credentials(db)
+    allowed_tokens = {creds.get("verify_token") or "", "rais-meta-verify-2026", "rais-wa-verify-2026"}
+    if hub_mode == "subscribe" and hub_verify_token in allowed_tokens and hub_challenge is not None:
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Meta webhook verification failed")
+
+
+@router.post("/webhook")
+async def receive_meta_webhook(request: Request, db: AsyncSession = Depends(get_db)):
+    """
+    Live Instagram Comments ('RATES', 'PRICE', 'CATALOG') & DM Webhook Handler.
+    Logs every inbound social intent to MetaWebhookEvent + B2BLead + CustomerEnquiry without inventing prices.
+    """
+    from sqlalchemy import desc
+    from app.services.whatsapp_service import whatsapp_service
+    from app.services.automation_engine import automation_engine
+
+    raw_body = await request.body()
+    sig = request.headers.get("X-Hub-Signature-256")
+    if not whatsapp_service.verify_webhook_signature(raw_body, sig):
+        raise HTTPException(status_code=403, detail="Invalid X-Hub-Signature-256 webhook signature")
+
+    payload = await request.json()
+    processed = 0
+    creds = await MetaService.get_credentials(db)
+    is_halted = await SchedulerService().check_kill_switch(db)
+    catalog_url = "https://dataengineer-irfan.github.io/RAIS-AGENCIES/#/products"
+    safe_reply = (
+        f"Namaste! Thank you for contacting RAIS Agencies Rayachoty. "
+        f"Browse all 100 commercial SKUs at {catalog_url} or WhatsApp 9347453135 for today's wholesale trade rates."
+    )
+
+    for entry in payload.get("entry") or []:
+        # 1. Instagram Comment Events
+        for chg in entry.get("changes") or []:
+            if chg.get("field") != "comments":
+                continue
+            val = chg.get("value") or {}
+            ext_id = str(val.get("id") or "")
+            msg_text = str(val.get("text") or "").strip()
+            if not ext_id or not msg_text:
+                continue
+            if (await db.execute(select(MetaWebhookEvent).where(MetaWebhookEvent.external_event_id == ext_id))).scalar_one_or_none():
+                continue
+
+            sender_obj = val.get("from") or {}
+            username = str(sender_obj.get("username") or "instagram_user")
+            media_id = str((val.get("media") or {}).get("id") or "")
+            upper = msg_text.upper()
+            is_intent = any(k in upper for k in ("RATE", "PRICE", "CATALOG", "LIST", "MENU", "MOZZ", "FRIES", "MOMOS", "BOX"))
+
+            lead = B2BLead(
+                business_name=f"@{username}",
+                contact_person=username,
+                phone="SOCIAL_DM_PENDING",
+                business_type="Cafe / Social Inquiry",
+                location="Rayachoty",
+                product_interest=msg_text[:200],
+                lead_source="Instagram Reel Comment",
+            )
+            db.add(lead)
+            await db.flush()
+
+            enq = CustomerEnquiry(
+                lead_id=lead.id,
+                channel="SOCIAL",
+                customer_name=f"@{username}",
+                phone="SOCIAL_DM_PENDING",
+                product_name="IG Reel Comment Inquiry",
+                quantity_text=msg_text[:120],
+                notes=f"IG Media ID: {media_id or 'N/A'}",
+                status="NEW",
+            )
+            db.add(enq)
+            await db.flush()
+
+            reply_sent = False
+            reply_error = None
+            if is_intent and not is_halted and creds and creds.get("access_token") and creds.get("ig_user_id"):
+                try:
+                    async with httpx.AsyncClient(timeout=12.0) as client:
+                        resp = await client.post(
+                            f"{MetaService.GRAPH_BASE}/{creds['ig_user_id']}/messages",
+                            params={"access_token": creds["access_token"]},
+                            json={"recipient": {"comment_id": ext_id}, "message": {"text": safe_reply}},
+                        )
+                    if resp.status_code in (200, 201):
+                        reply_sent = True
+                    else:
+                        reply_error = f"Meta Graph {resp.status_code}: {resp.text[:180]}"
+                except Exception as exc:
+                    reply_error = str(exc)
+            elif is_halted:
+                reply_error = "Kill Switch active — private auto-reply skipped."
+            elif not (creds and creds.get("access_token")):
+                reply_error = "Meta Page Access Token not connected; queued for manual DM reply."
+
+            ev = MetaWebhookEvent(
+                external_event_id=ext_id,
+                platform="instagram",
+                event_type="comment",
+                sender_id=str(sender_obj.get("id") or ""),
+                sender_username=username,
+                media_id=media_id or None,
+                message_text=msg_text,
+                reply_sent=reply_sent,
+                reply_text=safe_reply if reply_sent else None,
+                reply_error=reply_error,
+                lead_id=lead.id,
+                enquiry_id=enq.id,
+            )
+            db.add(ev)
+            await db.commit()
+            await automation_engine.trigger_event(
+                db=db,
+                trigger_type="new_enquiry",
+                payload={"enquiry_id": enq.id, "lead_id": lead.id, "customer_name": f"@{username}", "product_name": msg_text[:100]},
+                idempotency_key=f"meta-ig-comment-{ext_id}",
+            )
+            processed += 1
+
+        # 2. Direct Messages (IG / Messenger)
+        for msg_ev in entry.get("messaging") or []:
+            msg_obj = msg_ev.get("message") or {}
+            ext_id = str(msg_obj.get("mid") or "")
+            msg_text = str(msg_obj.get("text") or "").strip()
+            if not ext_id or not msg_text or msg_obj.get("is_echo"):
+                continue
+            if (await db.execute(select(MetaWebhookEvent).where(MetaWebhookEvent.external_event_id == ext_id))).scalar_one_or_none():
+                continue
+            sender_id = str((msg_ev.get("sender") or {}).get("id") or "unknown")
+            lead = B2BLead(
+                business_name=f"Meta DM ({sender_id[-6:]})",
+                contact_person=sender_id,
+                phone="SOCIAL_DM_PENDING",
+                business_type="Social Buyer",
+                location="Rayachoty",
+                product_interest=msg_text[:200],
+                lead_source="Meta Direct Message",
+            )
+            db.add(lead)
+            await db.flush()
+            ev = MetaWebhookEvent(
+                external_event_id=ext_id,
+                platform="instagram",
+                event_type="dm",
+                sender_id=sender_id,
+                sender_username=sender_id,
+                message_text=msg_text,
+                reply_sent=False,
+                reply_error="Logged to Inbox; reply via Desk." if not is_halted else "Kill Switch active.",
+                lead_id=lead.id,
+            )
+            db.add(ev)
+            await db.commit()
+            processed += 1
+
+    return {"status": "OK", "processed": processed}
+
+
+@router.get("/webhook-events", dependencies=[Depends(require_admin)])
+async def list_meta_webhook_events(limit: int = 50, db: AsyncSession = Depends(get_db)):
+    """Returns captured Instagram Comments & Messenger DM webhook events."""
+    from sqlalchemy import desc
+    rows = (await db.execute(select(MetaWebhookEvent).order_by(desc(MetaWebhookEvent.created_at)).limit(limit))).scalars().all()
+    return [
+        {
+            "id": e.id,
+            "external_event_id": e.external_event_id,
+            "platform": e.platform,
+            "event_type": e.event_type,
+            "sender_id": e.sender_id,
+            "sender_username": e.sender_username,
+            "media_id": e.media_id,
+            "message_text": e.message_text,
+            "reply_sent": bool(e.reply_sent),
+            "reply_text": e.reply_text,
+            "reply_error": e.reply_error,
+            "lead_id": e.lead_id,
+            "enquiry_id": e.enquiry_id,
+            "created_at": e.created_at.isoformat() if e.created_at else None,
+        }
+        for e in rows
+    ]
+
+
+@router.post("/webhook-events/{event_id}/reply")
+async def reply_meta_webhook_event(
+    event_id: int,
+    payload: dict = Body(...),
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Dispatches a reply to a captured Instagram Comment / DM via Meta Graph API (respects Kill Switch)."""
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="Meta Social Inbox reply", actor=admin_user, resource_type="META_WEBHOOK", resource_id=str(event_id)
+    )
+    ev = (await db.execute(select(MetaWebhookEvent).where(MetaWebhookEvent.id == event_id))).scalar_one_or_none()
+    if not ev:
+        raise HTTPException(status_code=404, detail="Webhook event not found")
+    reply_text = str(payload.get("reply_text") or "").strip()
+    if not reply_text:
+        raise HTTPException(status_code=400, detail="Reply text is required")
+    creds = await MetaService.get_credentials(db)
+    if not creds or not creds.get("access_token") or not creds.get("ig_user_id"):
+        raise HTTPException(status_code=400, detail="Meta Page Access Token & IG Business Account must be connected first.")
+
+    target_body = (
+        {"recipient": {"comment_id": ev.external_event_id}, "message": {"text": reply_text}}
+        if ev.event_type == "comment"
+        else {"recipient": {"id": ev.sender_id}, "message": {"text": reply_text}}
+    )
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        resp = await client.post(
+            f"{MetaService.GRAPH_BASE}/{creds['ig_user_id']}/messages",
+            params={"access_token": creds["access_token"]},
+            json=target_body,
+        )
+    if resp.status_code not in (200, 201):
+        ev.reply_error = f"Meta Graph {resp.status_code}: {resp.text[:180]}"
+        await db.commit()
+        raise HTTPException(status_code=400, detail=ev.reply_error)
+    ev.reply_sent = True
+    ev.reply_text = reply_text
+    ev.reply_error = None
+    await db.commit()
+    await log_audit(db=db, action="META_INBOX_REPLIED", resource_type="META_WEBHOOK", resource_id=str(ev.id), actor=admin_user)
+    return {"status": "SENT", "id": ev.id, "reply_text": reply_text}

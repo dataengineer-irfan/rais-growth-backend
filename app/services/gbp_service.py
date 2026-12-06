@@ -212,7 +212,12 @@ class GBPService:
             "actionable_instruction": "Complete OAuth flow via /api/v1/google/authorize."
         }
 
-    async def generate_authorization_url(self, db: AsyncSession, include_youtube: bool = False) -> Dict[str, str]:
+    async def generate_authorization_url(
+        self,
+        db: AsyncSession,
+        include_youtube: bool = False,
+        include_analytics: bool = False,
+    ) -> Dict[str, str]:
         """
         Generates Google OAuth 2.0 authorization URL using configured credentials and CSRF state.
         Never generates URL if credentials are not configured.
@@ -239,6 +244,11 @@ class GBPService:
                 "https://www.googleapis.com/auth/youtube.upload",
                 "https://www.googleapis.com/auth/youtube.readonly",
                 "https://www.googleapis.com/auth/youtube.force-ssl",
+            ])
+        if include_analytics:
+            scopes.extend([
+                "https://www.googleapis.com/auth/analytics.readonly",
+                "https://www.googleapis.com/auth/webmasters.readonly",
             ])
 
         params = {

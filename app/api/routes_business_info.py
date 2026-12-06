@@ -25,9 +25,9 @@ async def update_profile(data: BusinessProfileUpdate, db: AsyncSession = Depends
     return await business_info_service.update_profile(db, data)
 
 @router.get("/skus", response_model=List[CatalogSKURead])
-async def list_skus(db: AsyncSession = Depends(get_db)):
-    """List all approved catalog SKUs."""
-    return await business_info_service.list_skus(db)
+async def list_skus(include_legacy: bool = False, db: AsyncSession = Depends(get_db)):
+    """List all approved canonical catalog SKUs."""
+    return await business_info_service.list_skus(db, include_legacy=include_legacy)
 
 @router.post("/skus", response_model=CatalogSKURead, dependencies=[Depends(require_admin)])
 async def add_sku(data: CatalogSKUBase, db: AsyncSession = Depends(get_db)):
@@ -60,7 +60,27 @@ async def update_sku(sku_id: int, data: CatalogSKUUpdate, db: AsyncSession = Dep
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
+@router.delete("/skus/{sku_id}", dependencies=[Depends(require_admin)])
+async def delete_sku(sku_id: int, db: AsyncSession = Depends(get_db)):
+    try:
+        await business_info_service.delete_sku(db, sku_id)
+        return {"status": "DELETED", "id": sku_id}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
 @router.get("/service-areas", response_model=List[ServiceAreaRead])
 async def list_service_areas(db: AsyncSession = Depends(get_db)):
     """List commercial service areas."""
     return await business_info_service.list_service_areas(db)
+
+@router.post("/service-areas", response_model=ServiceAreaRead, dependencies=[Depends(require_admin)])
+async def add_service_area(data: ServiceAreaBase, db: AsyncSession = Depends(get_db)):
+    return await business_info_service.add_service_area(db, data)
+
+@router.delete("/service-areas/{area_id}", dependencies=[Depends(require_admin)])
+async def delete_service_area(area_id: int, db: AsyncSession = Depends(get_db)):
+    try:
+        await business_info_service.delete_service_area(db, area_id)
+        return {"status": "DELETED", "id": area_id}
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))

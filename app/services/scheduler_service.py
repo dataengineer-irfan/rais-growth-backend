@@ -1,6 +1,7 @@
 import uuid
 from datetime import datetime, timezone, timedelta
 from typing import Dict, Any, List, Optional
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from app.models.entities import (
@@ -9,8 +10,34 @@ from app.models.entities import (
 from app.core.audit import log_audit
 from app.services.gbp_service import gbp_service
 
+_WEEKDAY_MAP = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+
 class SchedulerService:
     """Persistent Publishing Engine with Idempotency and Emergency Kill-Switch."""
+
+    async def ensure_publishing_allowed(
+        self,
+        db: AsyncSession,
+        action_label: str = "outbound dispatch",
+        actor: str = "admin",
+        resource_type: str = "AUTOMATION",
+        resource_id: Optional[str] = None,
+    ) -> None:
+        """Blocks manual and scheduled publishing calls when emergency kill switch is engaged."""
+        if await self.check_kill_switch(db):
+            await log_audit(
+                db=db,
+                action="BLOCKED_BY_KILL_SWITCH",
+                resource_type=resource_type,
+                resource_id=resource_id,
+                actor=actor,
+                details={"action_blocked": action_label},
+            )
+            raise HTTPException(
+                status_code=423,
+                detail=f"Emergency Kill Switch is engaged — {action_label} is halted. Disengage in System Safety to resume.",
+            )
 
     async def check_kill_switch(self, db: AsyncSession) -> bool:
         """Returns True if emergency kill-switch is active (blocking all publishing)."""
@@ -71,13 +98,38 @@ class SchedulerService:
         posts = p_res.scalars().all()
 
         current_time = start_date or datetime.now(timezone.utc)
-        scheduled_count = 0
+        setting = (await db.execute(select(AutomationSetting).limit(1))).scalar_one_or_none()
+        target_weekdays = frequency_days
+        if not target_weekdays and setting and setting.posting_frequency_days:
+            parsed = [
+                _WEEKDAY_MAP[tok.strip().lower()[:3]]
+                for tok in setting.posting_frequency_days.split(",")
+                if tok.strip().lower()[:3] in _WEEKDAY_MAP
+            ]
+            target_weekdays = sorted(set(parsed)) if parsed else [0, 2, 4, 6]
+        if not target_weekdays:
+            target_weekdays = [0, 2, 4, 6]
 
+        ist_hour, ist_min = 10, 30
+        if setting and setting.preferred_post_time and ":" in setting.preferred_post_time:
+            try:
+                hh, mm = setting.preferred_post_time.strip().split(":", 1)
+                ist_hour, ist_min = max(0, min(23, int(hh))), max(0, min(59, int(mm)))
+            except ValueError:
+                ist_hour, ist_min = 10, 30
+
+        scheduled_count = 0
+        cursor_day = current_time.date()
         for idx, post in enumerate(posts):
+            while cursor_day.weekday() not in target_weekdays:
+                cursor_day += timedelta(days=1)
+            ist_dt = datetime(cursor_day.year, cursor_day.month, cursor_day.day, ist_hour, ist_min, tzinfo=timezone.utc)
+            post_time = ist_dt - timedelta(hours=5, minutes=30)
+            if post_time < current_time and idx == 0:
+                post_time = current_time
             post.status = PostStatus.SCHEDULED
-            # Schedule each post forward
-            post_time = current_time + timedelta(days=idx * 2, hours=10, minutes=30)
             post.scheduled_for = post_time
+            cursor_day += timedelta(days=1)
             
             # Idempotency token creation
             idempotency_token = f"rais_job_{campaign_id}_{post.id}_{uuid.uuid4().hex[:8]}"

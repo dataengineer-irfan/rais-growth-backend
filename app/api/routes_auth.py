@@ -50,6 +50,10 @@ async def login_admin(
     """Authenticates admin credentials server-side against Neon Postgres bcrypt hash and returns a Bearer JWT."""
     key = _client_key(request)
     now = time.time()
+    if len(_FAILED_ATTEMPTS) > 500:
+        stale = [k for k, v in _FAILED_ATTEMPTS.items() if v["locked_until"] < now and v["count"] == 0]
+        for k in stale[:250]:
+            _FAILED_ATTEMPTS.pop(k, None)
     rec = _FAILED_ATTEMPTS[key]
     if rec["locked_until"] > now:
         wait_s = max(1, int(rec["locked_until"] - now))
@@ -63,6 +67,15 @@ async def login_admin(
         rec["count"] += 1
         if rec["count"] >= _MAX_ATTEMPTS:
             rec["locked_until"] = now + _LOCKOUT_SECONDS
+        await log_audit(
+            db=db,
+            action="ADMIN_LOGIN_FAILED",
+            resource_type="AUTH",
+            resource_id=clean_user[:100],
+            actor=clean_user[:100],
+            details={"reason": "invalid_username"},
+            ip_address=key,
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid admin username or passkey.",
@@ -75,6 +88,7 @@ async def login_admin(
         acc = AdminAccount(
             username="admin",
             hashed_passkey=hash_password(settings.ADMIN_PASSKEY or "RAIS@516269"),
+            token_version=1,
         )
         db.add(acc)
         await db.commit()
@@ -83,6 +97,15 @@ async def login_admin(
     if not verify_password(payload.passkey.strip(), acc.hashed_passkey):
         rec["count"] += 1
         remaining = max(0, _MAX_ATTEMPTS - int(rec["count"]))
+        await log_audit(
+            db=db,
+            action="ADMIN_LOGIN_FAILED",
+            resource_type="AUTH",
+            resource_id=acc.username,
+            actor=clean_user,
+            details={"reason": "invalid_passkey", "attempts": int(rec["count"])},
+            ip_address=key,
+        )
         if rec["count"] >= _MAX_ATTEMPTS:
             rec["locked_until"] = now + _LOCKOUT_SECONDS
             raise HTTPException(
@@ -95,7 +118,7 @@ async def login_admin(
         )
 
     _FAILED_ATTEMPTS.pop(key, None)
-    token = create_access_token({"sub": clean_user, "role": "admin"})
+    token = create_access_token({"sub": clean_user, "role": "admin", "tv": acc.token_version or 1})
     await log_audit(
         db=db,
         action="ADMIN_LOGIN_SUCCESS",
@@ -103,6 +126,7 @@ async def login_admin(
         resource_id=acc.username,
         actor=clean_user,
         details={"client_ip": key},
+        ip_address=key,
     )
     return {
         "access_token": token,
@@ -121,10 +145,11 @@ async def verify_session(admin_user: str = Depends(require_admin)):
 @router.post("/change-passkey")
 async def change_admin_passkey(
     payload: ChangePasskeyRequest,
+    request: Request,
     admin_user: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Updates the bcrypt-hashed admin passkey persisted in Neon Postgres."""
+    """Updates the bcrypt-hashed admin passkey in Neon Postgres and revokes prior JWT sessions."""
     acc = (
         await db.execute(select(AdminAccount).where(AdminAccount.username == "admin"))
     ).scalar_one_or_none()
@@ -136,12 +161,20 @@ async def change_admin_passkey(
         raise HTTPException(status_code=400, detail="New passkey must be at least 6 characters.")
 
     acc.hashed_passkey = hash_password(new_clean)
+    acc.token_version = (acc.token_version or 1) + 1
     await db.commit()
+    new_token = create_access_token({"sub": admin_user, "role": "admin", "tv": acc.token_version})
     await log_audit(
         db=db,
         action="ADMIN_PASSKEY_CHANGED",
         resource_type="AUTH",
         resource_id=acc.username,
         actor=admin_user,
+        details={"revoked_prior_sessions": True},
+        ip_address=_client_key(request),
     )
-    return {"status": "SUCCESS", "message": "Admin passkey updated securely in cloud database."}
+    return {
+        "status": "SUCCESS",
+        "message": "Admin passkey updated securely and prior sessions invalidated.",
+        "access_token": new_token,
+    }

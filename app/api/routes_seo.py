@@ -1,14 +1,19 @@
-from typing import List, Dict, Any
+import json
+from typing import List, Dict, Any, Optional
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
+from app.core.audit import log_audit
 from app.core.database import get_db
 from app.core.security import require_admin
 from app.models.entities import (
     KeywordTarget, CompetitorSnapshot, BusinessProfile,
-    CatalogSKU, Review, ServiceArea, VerificationStatus
+    CatalogSKU, Review, ServiceArea, VerificationStatus, SeoQnAEntry
 )
-from app.schemas.schemas import KeywordTargetRead, CompetitorSnapshotRead, CompetitorSnapshotCreate
+from app.schemas.schemas import (
+    KeywordTargetRead, CompetitorSnapshotRead, CompetitorSnapshotCreate, CompetitorSnapshotUpdate
+)
 
 router = APIRouter(
     prefix="/seo",
@@ -16,33 +21,82 @@ router = APIRouter(
     dependencies=[Depends(require_admin)],
 )
 
+
+class KeywordCreatePayload(BaseModel):
+    keyword: str = Field(..., min_length=2, max_length=150)
+    intent: str = Field(default="Commercial B2B", max_length=50)
+    relevance_score: int = Field(default=85, ge=1, le=100)
+    language: str = Field(default="en", max_length=20)
+
+
+class SeoQnACreatePayload(BaseModel):
+    question: str = Field(..., min_length=5, max_length=500)
+    answer: str = Field(..., min_length=5, max_length=2000)
+    category: str = Field(default="General", max_length=100)
+    target_keywords: List[str] = Field(default_factory=list)
+
+
 @router.get("/keywords", response_model=List[KeywordTargetRead])
 async def list_keywords(db: AsyncSession = Depends(get_db)):
-    """List targeted local search keywords for Rayachoty and surrounding areas, dynamically syncing all 18 commercial keywords."""
+    """List targeted local search keywords; seeds defaults only when table is empty so deletions persist."""
     from app.seed_data.seed import INITIAL_KEYWORDS
-    stmt = select(KeywordTarget)
-    res = await db.execute(stmt)
-    existing_keywords = {k.keyword: k for k in res.scalars().all()}
-
-    has_changes = False
-    for kw_data in INITIAL_KEYWORDS:
-        if kw_data["keyword"] not in existing_keywords:
-            new_kw = KeywordTarget(
-                keyword=kw_data["keyword"],
-                intent=kw_data.get("intent", "Commercial B2B"),
-                relevance_score=kw_data.get("relevance_score", 90),
-                is_target=True,
-                language=kw_data.get("language", "en")
+    existing_count = (await db.execute(select(func.count(KeywordTarget.id)))).scalar() or 0
+    if existing_count == 0:
+        for kw_data in INITIAL_KEYWORDS:
+            db.add(
+                KeywordTarget(
+                    keyword=kw_data["keyword"],
+                    intent=kw_data.get("intent", "Commercial B2B"),
+                    relevance_score=kw_data.get("relevance_score", 90),
+                    is_target=True,
+                    language=kw_data.get("language", "en"),
+                )
             )
-            db.add(new_kw)
-            has_changes = True
-
-    if has_changes:
         await db.commit()
 
     stmt = select(KeywordTarget).order_by(KeywordTarget.relevance_score.desc())
     res = await db.execute(stmt)
     return res.scalars().all()
+
+
+@router.post("/keywords", response_model=KeywordTargetRead)
+async def create_keyword(
+    payload: KeywordCreatePayload,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    clean_kw = payload.keyword.strip().lower()
+    existing = (await db.execute(select(KeywordTarget).where(KeywordTarget.keyword == clean_kw))).scalar_one_or_none()
+    if existing:
+        raise HTTPException(status_code=409, detail="Keyword already tracked")
+    kw = KeywordTarget(
+        keyword=clean_kw,
+        intent=payload.intent.strip(),
+        relevance_score=payload.relevance_score,
+        is_target=True,
+        language=payload.language.strip(),
+    )
+    db.add(kw)
+    await db.commit()
+    await db.refresh(kw)
+    await log_audit(db=db, action="SEO_KEYWORD_CREATED", resource_type="SEO", resource_id=str(kw.id), actor=admin_user, details={"keyword": kw.keyword})
+    return kw
+
+
+@router.delete("/keywords/{kw_id}")
+async def delete_keyword(
+    kw_id: int,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    kw = (await db.execute(select(KeywordTarget).where(KeywordTarget.id == kw_id))).scalar_one_or_none()
+    if not kw:
+        raise HTTPException(status_code=404, detail="Keyword not found")
+    kw_text = kw.keyword
+    await db.delete(kw)
+    await db.commit()
+    await log_audit(db=db, action="SEO_KEYWORD_DELETED", resource_type="SEO", resource_id=str(kw_id), actor=admin_user, details={"keyword": kw_text})
+    return {"status": "DELETED", "id": kw_id}
 
 @router.get("/competitors", response_model=List[CompetitorSnapshotRead])
 async def list_competitors(db: AsyncSession = Depends(get_db)):
@@ -70,16 +124,42 @@ async def create_competitor(payload: CompetitorSnapshotCreate, db: AsyncSession 
     await db.refresh(comp)
     return comp
 
+@router.put("/competitors/{comp_id}", response_model=CompetitorSnapshotRead)
+async def update_competitor(
+    comp_id: int,
+    payload: CompetitorSnapshotUpdate,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Update a competitor snapshot."""
+    comp = (await db.execute(select(CompetitorSnapshot).where(CompetitorSnapshot.id == comp_id))).scalar_one_or_none()
+    if not comp:
+        raise HTTPException(status_code=404, detail="Competitor not found")
+    updates = payload.model_dump(exclude_unset=True)
+    for k, v in updates.items():
+        setattr(comp, k, v.strip() if isinstance(v, str) else v)
+    await db.commit()
+    await db.refresh(comp)
+    await log_audit(db=db, action="COMPETITOR_UPDATED", resource_type="COMPETITOR", resource_id=str(comp.id), actor=admin_user)
+    return comp
+
+
 @router.delete("/competitors/{comp_id}")
-async def delete_competitor(comp_id: int, db: AsyncSession = Depends(get_db)):
+async def delete_competitor(
+    comp_id: int,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     """Remove a competitor snapshot by ID."""
     stmt = select(CompetitorSnapshot).where(CompetitorSnapshot.id == comp_id)
     res = await db.execute(stmt)
     comp = res.scalar_one_or_none()
     if not comp:
         raise HTTPException(status_code=404, detail="Competitor not found")
+    comp_name = comp.competitor_name
     await db.delete(comp)
     await db.commit()
+    await log_audit(db=db, action="COMPETITOR_DELETED", resource_type="COMPETITOR", resource_id=str(comp_id), actor=admin_user, details={"name": comp_name})
     return {"status": "DELETED", "id": comp_id}
 
 @router.get("/audit")
@@ -206,28 +286,91 @@ SEEDED_QNA = [
     }
 ]
 
-@router.get("/qna")
-async def get_google_qna():
-    """
-    ALGORITHMIC ENHANCEMENT 2: Google Q&A Pre-seeding Engine for 'Ask Maps' AI.
-    Returns 5 high-intent B2B Q&As optimized for Google's Conversational Search & Local Pack entity graph.
-    """
+def _serialize_qna(row: SeoQnAEntry) -> Dict[str, Any]:
     return {
-        "status": "SUCCESS",
-        "total_entries": len(SEEDED_QNA),
-        "qna_list": SEEDED_QNA,
-        "schema_type": "FAQPage",
-        "indexed_in_schema": True
+        "id": row.id,
+        "question": row.question,
+        "answer": row.answer,
+        "category": row.category,
+        "target_keywords": json.loads(row.target_keywords_json or "[]"),
     }
 
-@router.post("/qna/seed")
-async def seed_google_qna():
-    """Seeds and validates Google Maps Q&A knowledge graph entries."""
+
+async def _ensure_qna_rows(db: AsyncSession) -> List[SeoQnAEntry]:
+    existing = list((await db.execute(select(SeoQnAEntry).order_by(SeoQnAEntry.id))).scalars().all())
+    if not existing:
+        for item in SEEDED_QNA:
+            rec = SeoQnAEntry(
+                question=item["question"],
+                answer=item["answer"],
+                category=item.get("category", "General"),
+                target_keywords_json=json.dumps(item.get("target_keywords", [])),
+                is_active=True,
+            )
+            db.add(rec)
+        await db.commit()
+        existing = list((await db.execute(select(SeoQnAEntry).order_by(SeoQnAEntry.id))).scalars().all())
+    return existing
+
+
+@router.get("/qna")
+async def get_google_qna(db: AsyncSession = Depends(get_db)):
+    """Returns DB-persisted high-intent B2B Q&As optimized for Schema.org FAQPage & GBP Q&A."""
+    rows = await _ensure_qna_rows(db)
+    qna_list = [_serialize_qna(r) for r in rows]
     return {
         "status": "SUCCESS",
-        "message": "5 High-Intent B2B Q&As active and synchronized with Schema.org FAQPage (Website Schema only — not published to Google Maps Q&A API).",
-        "seeded_count": len(SEEDED_QNA)
+        "total_entries": len(qna_list),
+        "qna_list": qna_list,
+        "schema_type": "FAQPage",
+        "indexed_in_schema": True,
     }
+
+
+@router.post("/qna/seed")
+async def seed_google_qna(db: AsyncSession = Depends(get_db)):
+    """Ensures default B2B FAQ entries exist in Postgres for website Schema.org synchronization."""
+    rows = await _ensure_qna_rows(db)
+    return {
+        "status": "SUCCESS",
+        "message": f"{len(rows)} High-Intent B2B Q&As persisted in Postgres & synchronized for Schema.org FAQPage.",
+        "seeded_count": len(rows),
+    }
+
+
+@router.post("/qna")
+async def create_google_qna(
+    payload: SeoQnACreatePayload,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = SeoQnAEntry(
+        question=payload.question.strip(),
+        answer=payload.answer.strip(),
+        category=payload.category.strip() or "General",
+        target_keywords_json=json.dumps(payload.target_keywords),
+        is_active=True,
+    )
+    db.add(rec)
+    await db.commit()
+    await db.refresh(rec)
+    await log_audit(db=db, action="SEO_QNA_CREATED", resource_type="SEO", resource_id=str(rec.id), actor=admin_user)
+    return _serialize_qna(rec)
+
+
+@router.delete("/qna/{qna_id}")
+async def delete_google_qna(
+    qna_id: int,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    rec = (await db.execute(select(SeoQnAEntry).where(SeoQnAEntry.id == qna_id))).scalar_one_or_none()
+    if not rec:
+        raise HTTPException(status_code=404, detail="FAQ entry not found")
+    await db.delete(rec)
+    await db.commit()
+    await log_audit(db=db, action="SEO_QNA_DELETED", resource_type="SEO", resource_id=str(qna_id), actor=admin_user)
+    return {"status": "DELETED", "id": qna_id}
 
 
 @router.post("/competitors/{comp_id}/check")

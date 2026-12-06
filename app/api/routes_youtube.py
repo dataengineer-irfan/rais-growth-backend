@@ -539,9 +539,12 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
         )
 
 
-@router.post("/publish-next", response_model=YouTubePublishResult, dependencies=[Depends(require_admin)])
-async def publish_next_video(db: AsyncSession = Depends(get_db)):
+@router.post("/publish-next", response_model=YouTubePublishResult)
+async def publish_next_video(admin_user: str = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     """Uploads the next genuinely queued Drive video to YouTube via YouTube Data API v3."""
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="YouTube publish-next", actor=admin_user, resource_type="YOUTUBE_QUEUE"
+    )
     stmt = (
         select(YouTubeQueueItem)
         .where(YouTubeQueueItem.status == YouTubeQueueStatus.QUEUED)
@@ -557,9 +560,12 @@ async def publish_next_video(db: AsyncSession = Depends(get_db)):
     return await _upload_drive_file_to_youtube(next_item, db)
 
 
-@router.post("/publish-item/{item_id}", response_model=YouTubePublishResult, dependencies=[Depends(require_admin)])
-async def publish_specific_item(item_id: int, db: AsyncSession = Depends(get_db)):
+@router.post("/publish-item/{item_id}", response_model=YouTubePublishResult)
+async def publish_specific_item(item_id: int, admin_user: str = Depends(require_admin), db: AsyncSession = Depends(get_db)):
     """Immediately uploads a specific queued Drive video to YouTube Data API v3."""
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="YouTube publish-item", actor=admin_user, resource_type="YOUTUBE_QUEUE", resource_id=str(item_id)
+    )
     item = (await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.id == item_id))).scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Queue item not found")
@@ -785,6 +791,35 @@ async def run_autopilot_cycle(db: AsyncSession) -> Dict[str, Any]:
         if len(published_items) >= max_per_cycle:
             break
 
+    # Also process any scheduled ReelsAsset rows whose scheduled_for <= now
+    try:
+        from app.models.entities import ReelsAsset, ReelAssetStatus
+        due_reels = (
+            await db.execute(
+                select(ReelsAsset).where(
+                    ReelsAsset.status == ReelAssetStatus.SCHEDULED,
+                    ReelsAsset.scheduled_for <= now_utc,
+                )
+            )
+        ).scalars().all()
+        for r in due_reels[:2]:
+            linked = None
+            if r.youtube_queue_item_id:
+                linked = (await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.id == r.youtube_queue_item_id))).scalar_one_or_none()
+            elif r.drive_file_id:
+                linked = (await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.drive_file_id == r.drive_file_id))).scalar_one_or_none()
+            if linked:
+                r_targets = [p for p in json.loads(r.platforms_json or '["youtube","instagram","facebook"]') if p in runnable_targets]
+                if r_targets:
+                    r_out = await _dispatch_item_to_channels(linked, r_targets, db)
+                    pub_u = linked.ig_url or linked.fb_url or linked.youtube_url
+                    if pub_u:
+                        r.status = ReelAssetStatus.PUBLISHED
+                        r.published_url = pub_u
+                        await db.commit()
+    except Exception:
+        pass
+
     return {
         "status": "PARTIAL" if (errors and published_items) else ("ERROR" if errors else "SUCCESS"),
         "new_videos_found": sync_res.new_videos_found,
@@ -856,16 +891,20 @@ async def trigger_autopilot_run(
     return await _run_autopilot_locked(db)
 
 
-@router.post("/publish-multi/{item_id}", dependencies=[Depends(require_admin)])
+@router.post("/publish-multi/{item_id}")
 async def publish_item_multi_platform(
     item_id: int,
     payload: Optional[MetaPublishRequest] = Body(default=None),
+    admin_user: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Unified cross-platform publisher: dispatches one synced Drive video to selected channels
     among YouTube Shorts, Instagram Reels (@rais_agencies_frozen_foods), and Facebook Page (+ First Comments).
     """
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="Multi-platform video publish", actor=admin_user, resource_type="YOUTUBE_QUEUE", resource_id=str(item_id)
+    )
     item = (await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.id == item_id))).scalar_one_or_none()
     if not item:
         raise HTTPException(status_code=404, detail="Queue item not found")

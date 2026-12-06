@@ -1,6 +1,7 @@
 import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List
+import httpx
 from fastapi import APIRouter, Depends
 from sqlalchemy import text, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -8,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import require_admin
-from app.models.entities import IntegrationSyncLog
+from app.models.entities import AutomationSetting, IntegrationSyncLog, WorkerHeartbeat
 from app.services.gbp_service import gbp_service
 from app.services.meta_service import MetaService
 from app.services.video_ai_service import VideoAIService
@@ -22,10 +23,10 @@ router = APIRouter(
 
 
 @router.get("/health")
-async def get_integrations_health(db: AsyncSession = Depends(get_db)):
+async def get_integrations_health(live_probe: bool = False, db: AsyncSession = Depends(get_db)):
     """
     Verifies actual connectivity/configuration state for all 12 platform integrations.
-    Never simulates CONNECTED when credentials or permissions are missing.
+    Supports live_probe=True to actively ping Meta & Gemini endpoints on demand.
     """
     now = datetime.now(timezone.utc).isoformat()
     checks: List[Dict[str, Any]] = []
@@ -65,20 +66,51 @@ async def get_integrations_health(db: AsyncSession = Depends(get_db)):
 
     # 4. Meta Graph API
     meta_st = await MetaService.get_status(db)
+    meta_status = "CONNECTED" if meta_st.get("connected") else "DISCONNECTED"
+    meta_detail = f"Page {meta_st.get('page_name')} / @{meta_st.get('ig_username')}" if meta_st.get("connected") else meta_st.get("message")
+    if live_probe and meta_st.get("connected"):
+        try:
+            creds = await MetaService.get_credentials(db)
+            if creds and creds.get("access_token") and creds.get("page_id"):
+                async with httpx.AsyncClient(timeout=8.0) as client:
+                    mr = await client.get(
+                        f"{MetaService.GRAPH_BASE}/{creds['page_id']}",
+                        params={"fields": "id,name", "access_token": creds["access_token"]},
+                    )
+                if mr.status_code != 200:
+                    meta_status = "TOKEN_INVALID"
+                    meta_detail = f"Live probe HTTP {mr.status_code}: {mr.text[:140]}"
+        except Exception as exc:
+            meta_status = "UNAVAILABLE"
+            meta_detail = f"Live probe failed: {exc}"
     checks.append({
         "name": "Meta Graph API (IG & FB)",
-        "status": "CONNECTED" if meta_st.get("connected") else "DISCONNECTED",
+        "status": meta_status,
         "last_checked_at": now,
-        "detail": f"Page {meta_st.get('page_name')} / @{meta_st.get('ig_username')}" if meta_st.get("connected") else meta_st.get("message"),
+        "detail": meta_detail,
     })
 
     # 5. Gemini AI
     gem_key = await VideoAIService.resolve_gemini_key(db)
+    gem_status = "CONNECTED" if gem_key else "DISCONNECTED"
+    gem_detail = "Gemini API key configured." if gem_key else "GEMINI_API_KEY not configured; falling back to template engine."
+    if live_probe and gem_key:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                gr = await client.get("https://generativelanguage.googleapis.com/v1beta/models", params={"key": gem_key})
+            if gr.status_code == 200:
+                gem_detail = "Live Gemini API key probe succeeded."
+            else:
+                gem_status = "AUTH_ERROR" if gr.status_code in (401, 403) else "API_ERROR"
+                gem_detail = f"Live Gemini probe HTTP {gr.status_code}"
+        except Exception as exc:
+            gem_status = "UNAVAILABLE"
+            gem_detail = f"Live probe failed: {exc}"
     checks.append({
         "name": "Gemini AI",
-        "status": "CONNECTED" if gem_key else "DISCONNECTED",
+        "status": gem_status,
         "last_checked_at": now,
-        "detail": "Gemini API key configured." if gem_key else "GEMINI_API_KEY not configured; falling back to template engine.",
+        "detail": gem_detail,
     })
 
     # 6. WhatsApp Cloud API
@@ -99,11 +131,13 @@ async def get_integrations_health(db: AsyncSession = Depends(get_db)):
     })
 
     # 8. GA4 & Google Search Console
+    auto_setting = (await db.execute(select(AutomationSetting).limit(1))).scalar_one_or_none()
+    ga4_prop = ((auto_setting.ga4_property_id if auto_setting else None) or settings.GA4_PROPERTY_ID or "").strip()
     checks.append({
         "name": "Google Analytics 4 (Data API)",
-        "status": "CONNECTED" if (settings.GA4_PROPERTY_ID and gbp_st.get("connected")) else "DISCONNECTED",
+        "status": "CONNECTED" if (ga4_prop and gbp_st.get("connected") and "analytics" in scopes) else ("PERMISSION_MISSING" if ga4_prop and gbp_st.get("connected") else "DISCONNECTED"),
         "last_checked_at": now,
-        "detail": f"Property {settings.GA4_PROPERTY_ID}" if settings.GA4_PROPERTY_ID else "GA4_PROPERTY_ID not configured; using Neon storefront telemetry.",
+        "detail": f"Property {ga4_prop}" if ga4_prop else "GA4 Property ID not configured; using website analytics tracker.",
     })
     checks.append({
         "name": "Google Search Console",
@@ -112,12 +146,24 @@ async def get_integrations_health(db: AsyncSession = Depends(get_db)):
         "detail": f"Site {settings.GSC_SITE_URL}" if "webmasters" in scopes else "Search Console OAuth scope (webmasters.readonly) not granted.",
     })
 
-    # 9. Background Worker
+    # 9. Background Worker (Real Heartbeat)
+    hb = (
+        await db.execute(select(WorkerHeartbeat).where(WorkerHeartbeat.worker_name == "drive_autopilot"))
+    ).scalar_one_or_none()
+    if hb:
+        w_status = "CONNECTED" if hb.status in ("OK", "IDLE", "RUNNING") else hb.status
+        w_detail = (
+            f"Last cycle {hb.status} at {hb.last_finished_at.isoformat() if hb.last_finished_at else hb.updated_at.isoformat()}"
+            + (f" — Error: {hb.last_error[:120]}" if hb.last_error else "")
+        )
+    else:
+        w_status = "IDLE"
+        w_detail = "Background Drive & workflow loop initialized; awaiting first heartbeat execution."
     checks.append({
         "name": "Background Automation Worker",
-        "status": "CONNECTED",
+        "status": w_status,
         "last_checked_at": now,
-        "detail": "FastAPI lifespan Drive watcher & workflow engine active.",
+        "detail": w_detail,
     })
 
     for c in checks:

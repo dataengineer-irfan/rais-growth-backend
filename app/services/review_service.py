@@ -119,6 +119,16 @@ class ReviewService:
                     existing.has_replied = True
 
         await db.commit()
+        if imported_count > 0:
+            try:
+                from app.services.automation_engine import automation_engine
+                await automation_engine.trigger_event(
+                    db=db,
+                    trigger_type="new_review",
+                    payload={"imported_count": imported_count, "theme": "New Google Maps Review Received"},
+                )
+            except Exception:
+                pass
         return imported_count
 
     def generate_response_draft(self, review: Review) -> Dict[str, str]:

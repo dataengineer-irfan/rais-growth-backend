@@ -205,6 +205,15 @@ async def init_db():
                             ("usage_count", "INTEGER DEFAULT 0"),
                             ("thumbnail_url", "VARCHAR(500)"),
                         ],
+                        "admin_accounts": [
+                            ("token_version", "INTEGER DEFAULT 1"),
+                        ],
+                        "automation_settings": [
+                            ("ga4_property_id", "VARCHAR(64)"),
+                        ],
+                        "customer_enquiries": [
+                            ("line_items_json", "TEXT"),
+                        ],
                     }
                     for tbl, cols in additive_sqlite.items():
                         res_t = sync_conn.execute(text(f"PRAGMA table_info({tbl})"))
@@ -253,6 +262,9 @@ async def init_db():
                     ("media_assets", "file_hash", "VARCHAR(64)"),
                     ("media_assets", "usage_count", "INTEGER DEFAULT 0"),
                     ("media_assets", "thumbnail_url", "VARCHAR(500)"),
+                    ("admin_accounts", "token_version", "INTEGER NOT NULL DEFAULT 1"),
+                    ("automation_settings", "ga4_property_id", "VARCHAR(64)"),
+                    ("customer_enquiries", "line_items_json", "TEXT"),
                 ]
                 for tbl, col, col_def in pg_col_alters:
                     if (tbl, col) not in existing_cols:
@@ -261,6 +273,19 @@ async def init_db():
                             sync_conn.execute(text(stmt))
                         except Exception as exc:
                             print(f"[DB MIGRATION WARNING] {stmt}: {exc}")
+
+                # Expand media_assets.file_path from VARCHAR(500) -> TEXT on existing Neon Postgres tables
+                try:
+                    fp_type = sync_conn.execute(
+                        text(
+                            "SELECT data_type FROM information_schema.columns "
+                            "WHERE table_schema = 'public' AND table_name = 'media_assets' AND column_name = 'file_path'"
+                        )
+                    ).scalar()
+                    if fp_type and fp_type.lower() != "text":
+                        sync_conn.execute(text("ALTER TABLE media_assets ALTER COLUMN file_path TYPE TEXT"))
+                except Exception as exc:
+                    print(f"[DB MIGRATION WARNING] ALTER media_assets.file_path TYPE TEXT: {exc}")
 
                 has_idx = sync_conn.execute(
                     text("SELECT 1 FROM pg_indexes WHERE indexname = 'ix_media_assets_file_hash'")

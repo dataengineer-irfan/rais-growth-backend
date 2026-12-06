@@ -1,4 +1,4 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select, desc
@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import require_admin
 from app.models.entities import WhatsAppMessage
+from app.services.scheduler_service import SchedulerService
 from app.services.whatsapp_service import WHATSAPP_TEMPLATES, whatsapp_service
 
 router = APIRouter(prefix="/whatsapp", tags=["WhatsApp Business Cloud API"])
@@ -24,6 +25,7 @@ class WhatsAppSendPayload(BaseModel):
     body: str = Field(..., min_length=1)
     lead_id: Optional[int] = None
     template_name: Optional[str] = None
+    template_params: Optional[List[str]] = None
 
 
 @router.get("/webhook")
@@ -113,12 +115,20 @@ async def list_whatsapp_messages(limit: int = 100, db: AsyncSession = Depends(ge
     ]
 
 
-@router.post("/send", dependencies=[Depends(require_admin)])
-async def send_whatsapp_message(body: WhatsAppSendPayload, db: AsyncSession = Depends(get_db)):
+@router.post("/send")
+async def send_whatsapp_message(
+    body: WhatsAppSendPayload,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="WhatsApp outbound send", actor=admin_user, resource_type="WHATSAPP"
+    )
     return await whatsapp_service.send_text_message(
         db=db,
         phone=body.phone,
         body=body.body,
         lead_id=body.lead_id,
         template_name=body.template_name,
+        template_params=body.template_params,
     )

@@ -1,3 +1,4 @@
+from collections import Counter
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -83,11 +84,26 @@ async def ask_business_intelligence(body: AIAskPayload, db: AsyncSession = Depen
 
     if any(k in q for k in ("enquir", "product", "order", "promote", "stock", "sku")):
         enqs = (await db.execute(select(CustomerEnquiry).order_by(desc(CustomerEnquiry.created_at)))).scalars().all()
-        skus = (await db.execute(select(CatalogSKU))).scalars().all()
+        skus = (await db.execute(select(CatalogSKU).where(CatalogSKU.source != "RAIS Legacy Alias"))).scalars().all()
+        if not skus:
+            skus = (await db.execute(select(CatalogSKU))).scalars().all()
         sources.extend(["customer_enquiries", "catalog_skus"])
         in_stock_focus = [s for s in skus if s.in_stock and s.is_commercial_focus]
+        product_counts = Counter(
+            (e.product_name or e.product_sku or "Unspecified Catalog Enquiry")
+            for e in enqs
+        )
         facts.append(f"Total recorded customer enquiries: {len(enqs)}.")
+        if product_counts:
+            top_enq_summary = ", ".join(f"{name} ({cnt})" for name, cnt in product_counts.most_common(5))
+            facts.append(f"Most enquired products: {top_enq_summary}.")
         facts.append(f"Verified catalog SKUs: {len(skus)} ({len(in_stock_focus)} commercial focus in stock).")
+        for name, cnt in product_counts.most_common(5):
+            supporting_records.append({
+                "table": "customer_enquiries",
+                "product": name,
+                "enquiry_count": cnt,
+            })
         for e in enqs[:5]:
             supporting_records.append({
                 "table": "customer_enquiries",
@@ -215,28 +231,34 @@ async def ask_business_intelligence(body: AIAskPayload, db: AsyncSession = Depen
 
 @router.post("/content-factory")
 async def generate_multi_platform_content(body: ContentFactoryPayload, db: AsyncSession = Depends(get_db)):
+    from app.services.ai_content_engine import ai_content_engine
+
     sku_obj = None
     if body.target_sku:
         sku_obj = (await db.execute(select(CatalogSKU).where(CatalogSKU.sku == body.target_sku))).scalar_one_or_none()
 
     prod_label = f"{sku_obj.brand} {sku_obj.name} ({sku_obj.pack_size})" if sku_obj else body.theme
-    price_line = (
-        f"Verified Trade Rate: ₹{sku_obj.selling_price}/{sku_obj.price_unit or sku_obj.pack_size}"
-        if (sku_obj and sku_obj.selling_price is not None)
-        else "Trade rates shared directly on WhatsApp 9347453135."
-    )
+    # Margin protection: never disclose unit/trade rupee amounts inside public marketing posts
+    price_line = "Direct trade rates shared strictly on call or WhatsApp 9347453135."
 
     ai_status = "MISSING_API_KEY"
     fallback_reason: Optional[str] = "GEMINI_API_KEY is not configured"
     gemini_key = await VideoAIService.resolve_gemini_key(db)
+    raw_variations: List[Dict[str, Any]] = []
+    used_engine = "template_engine"
+    model_used: Optional[str] = None
+
     if gemini_key:
         ai_status = "API_ERROR"
         fallback_reason = "Gemini returned no structured variations"
         prompt = (
             f"Create {body.variations} B2B marketing variation(s) for RAIS Agencies, Beside Indel Money Bank, Sundupalli Road, Rayachoty.\n"
             f"Channel: {body.channel} | Theme: {body.theme} | Product: {prod_label} | Language: {body.language}\n"
-            f"Verified Price Policy: {price_line}\n"
-            "Rules: Never invent prices, discounts, stock, or fake claims. Only use phone 9347453135.\n"
+            f"Policy: {price_line}\n"
+            "Strict compliance rules:\n"
+            "- NEVER include currency symbols, Rs., INR, ₹ amounts, or per-kg prices.\n"
+            "- Only reference verified phone/WhatsApp 9347453135 (no other 10-digit numbers).\n"
+            "- Never claim 'Authorized Distributor of ITC/Amul/Milky Mist', '24/7 delivery', '60+ outlets', or '#1 rank'.\n"
             "Return STRICT JSON: {\"variations\": [{\"headline\": \"...\", \"english\": \"...\", \"telugu\": \"...\", \"hindi\": \"...\", \"hashtags\": \"...\"}]}"
         )
         try:
@@ -255,15 +277,12 @@ async def generate_multi_platform_content(body: ContentFactoryPayload, db: Async
                         raw = resp.json().get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "{}")
                         parsed = json.loads(raw)
                         if parsed.get("variations"):
-                            db.add(AIGenerationLog(task_type=f"content_{body.channel}", provider="gemini", model_used=model, prompt_summary=body.theme, fallback_used=False))
-                            await db.commit()
-                            return {
-                                "generation_engine": "gemini",
-                                "ai_status": "SUCCESS",
-                                "fallback_reason": None,
-                                "model": model,
-                                "variations": parsed["variations"],
-                            }
+                            raw_variations = parsed["variations"]
+                            used_engine = "gemini"
+                            ai_status = "SUCCESS"
+                            fallback_reason = None
+                            model_used = model
+                            break
                     elif resp.status_code in (401, 403):
                         ai_status = "AUTH_ERROR"
                         fallback_reason = f"Gemini authentication failed ({resp.status_code})"
@@ -280,30 +299,66 @@ async def generate_multi_platform_content(body: ContentFactoryPayload, db: Async
             ai_status = "API_ERROR"
             fallback_reason = str(exc)
 
-    # Explicit honest template fallback
-    variations = []
-    for idx in range(body.variations):
-        variations.append({
-            "headline": f"{body.theme} — {prod_label} | RAIS Agencies Rayachoty (Var {idx + 1})",
-            "english": (
-                f"Commercial B2B supply of {prod_label} available at RAIS Agencies, Beside Indel Money Bank, "
-                f"Sundupalli Road, Rayachoty. -18°C cold-chain integrity for cafes, bakeries & QSR kitchens. {price_line}"
-            ),
-            "telugu": (
-                f"రాయచోటి RAIS Agencies నుండి {prod_label} -18°C కోల్డ్ చైన్ హోల్‌సేల్ సప్లై. ఆర్డర్ల కోసం 9347453135 కు కాల్ లేదా వాట్సాప్ చేయండి."
-            ),
-            "hindi": (
-                f"RAIS Agencies रायचोटी से {prod_label} की -18°C कोल्ड-चेन होलसेल सप्लाई। ऑर्डर के लिए 9347453135 पर WhatsApp करें।"
-            ),
-            "hashtags": "#RAISAgencies #Rayachoty #FrozenFoodWholesale #CafeSupplies #AnnamayyaDistrict",
+    if not raw_variations:
+        for idx in range(body.variations):
+            raw_variations.append({
+                "headline": f"{body.theme} — {prod_label} | RAIS Agencies Rayachoty (Var {idx + 1})",
+                "english": (
+                    f"Commercial B2B supply of {prod_label} available at RAIS Agencies, Beside Indel Money Bank, "
+                    f"Sundupalli Road, Rayachoty. -18°C cold-chain integrity for cafes, bakeries & QSR kitchens. {price_line}"
+                ),
+                "telugu": (
+                    f"రాయచోటి RAIS Agencies నుండి {prod_label} -18°C కోల్డ్ చైన్ హోల్‌సేల్ సప్లై. ఆర్డర్ల కోసం 9347453135 కు కాల్ లేదా వాట్సాప్ చేయండి."
+                ),
+                "hindi": (
+                    f"RAIS Agencies रायचोटी से {prod_label} की -18°C कोल्ड-चेन होलसेल सप्लाई। ऑर्डर के लिए 9347453135 पर WhatsApp करें।"
+                ),
+                "hashtags": "#RAISAgencies #Rayachoty #FrozenFoodWholesale #CafeSupplies #AnnamayyaDistrict",
+            })
+
+    validated_variations: List[Dict[str, Any]] = []
+    all_errors: List[str] = []
+    all_warnings: List[str] = []
+    for var in raw_variations:
+        candidate = {
+            "headline": str(var.get("headline") or ""),
+            "content_english": str(var.get("english") or ""),
+            "content_telugu": str(var.get("telugu") or ""),
+            "target_product_sku": sku_obj.sku if sku_obj else None,
+        }
+        report = await ai_content_engine.validate_post_content(db, candidate)
+        if not report["is_valid"]:
+            all_errors.extend(report["errors"])
+        all_warnings.extend(report["warnings"])
+        validated_variations.append({
+            **var,
+            "validation": {
+                "is_valid": report["is_valid"],
+                "errors": report["errors"],
+                "warnings": report["warnings"],
+            },
         })
 
-    db.add(AIGenerationLog(task_type=f"content_{body.channel}", provider="template_engine", prompt_summary=body.theme, fallback_used=True))
+    db.add(
+        AIGenerationLog(
+            task_type=f"content_{body.channel}",
+            provider=used_engine,
+            model_used=model_used,
+            prompt_summary=body.theme,
+            fallback_used=(used_engine != "gemini"),
+        )
+    )
     await db.commit()
+
     return {
-        "generation_engine": "template_engine",
+        "generation_engine": used_engine,
         "ai_status": ai_status,
         "fallback_reason": fallback_reason,
-        "model": None,
-        "variations": variations,
+        "model": model_used,
+        "validation_report": {
+            "is_valid": len(all_errors) == 0,
+            "errors": all_errors,
+            "warnings": all_warnings,
+        },
+        "variations": validated_variations,
     }

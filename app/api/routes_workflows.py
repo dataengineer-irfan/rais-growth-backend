@@ -34,6 +34,17 @@ class WorkflowCreatePayload(BaseModel):
     schedule_cron: Optional[str] = None
 
 
+class WorkflowUpdatePayload(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=2, max_length=200)
+    description: Optional[str] = None
+    trigger_type: Optional[str] = Field(default=None, max_length=60)
+    conditions: Optional[List[Dict[str, Any]]] = None
+    actions: Optional[List[Dict[str, Any]]] = None
+    approval_required: Optional[bool] = None
+    schedule_cron: Optional[str] = None
+    is_active: Optional[bool] = None
+
+
 class WorkflowTriggerPayload(BaseModel):
     payload: Dict[str, Any] = Field(default_factory=dict)
     idempotency_key: Optional[str] = None
@@ -179,6 +190,35 @@ async def resume_workflow(workflow_id: int, db: AsyncSession = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Workflow not found")
     wf.is_paused = False
     wf.is_active = True
+    await db.commit()
+    await db.refresh(wf)
+    return _serialize_workflow(wf)
+
+
+@router.put("/{workflow_id}", dependencies=[Depends(require_admin)])
+async def update_workflow(workflow_id: int, body: WorkflowUpdatePayload, db: AsyncSession = Depends(get_db)):
+    wf = (await db.execute(select(WorkflowDefinition).where(WorkflowDefinition.id == workflow_id))).scalar_one_or_none()
+    if not wf:
+        raise HTTPException(status_code=404, detail="Workflow not found")
+    if body.trigger_type is not None:
+        if body.trigger_type not in SUPPORTED_TRIGGERS:
+            raise HTTPException(status_code=400, detail=f"Unsupported trigger_type '{body.trigger_type}'")
+        wf.trigger_type = body.trigger_type
+    if body.name is not None:
+        wf.name = body.name.strip()
+    if body.description is not None:
+        wf.description = body.description
+    if body.conditions is not None:
+        wf.conditions_json = json.dumps(body.conditions)
+    if body.actions is not None:
+        wf.actions_json = json.dumps(body.actions)
+    if body.approval_required is not None:
+        wf.approval_required = body.approval_required
+    if body.schedule_cron is not None:
+        wf.schedule_cron = body.schedule_cron
+    if body.is_active is not None:
+        wf.is_active = body.is_active
+    wf.next_run_at = compute_next_run_at(wf.trigger_type, wf.schedule_cron)
     await db.commit()
     await db.refresh(wf)
     return _serialize_workflow(wf)

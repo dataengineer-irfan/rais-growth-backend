@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
 from app.core.security import require_admin
-from app.models.entities import AnalyticsEvent, YouTubeQueueItem, YouTubeQueueStatus
+from app.models.entities import AnalyticsEvent, AutomationSetting, YouTubeQueueItem, YouTubeQueueStatus
 from app.services.gbp_service import gbp_service
 from app.services.meta_service import MetaService
 
@@ -79,6 +79,10 @@ async def get_analytics_summary(
     by_type = Counter(r.event_type for r in rows)
     by_source = Counter(r.source for r in rows)
     by_product = Counter(r.product_name for r in rows if r.product_name)
+    by_day: Dict[str, int] = Counter()
+    for r in rows:
+        if r.created_at:
+            by_day[r.created_at.date().isoformat()] += 1
     unique_visitors = len({r.visitor_id for r in rows if r.visitor_id})
 
     return {
@@ -91,7 +95,11 @@ async def get_analytics_summary(
         "whatsapp_clicks": by_type.get("WHATSAPP_CLICK", 0),
         "quote_adds": by_type.get("QUOTE_ADD", 0),
         "sources": dict(by_source),
-        "top_products": [{"name": name, "count": cnt} for name, cnt in by_product.most_common(5)],
+        "daily_series": [
+            {"date": d, "events": cnt}
+            for d, cnt in sorted(by_day.items())
+        ],
+        "top_products": [{"name": name, "count": cnt} for name, cnt in by_product.most_common(8)],
         "recent_events": [
             {
                 "id": r.id,
@@ -257,14 +265,16 @@ async def get_ga4_analytics(days: int = 30, db: AsyncSession = Depends(get_db)):
     """
     from app.core.config import settings
 
-    prop_id = (settings.GA4_PROPERTY_ID or "").strip()
+    auto_setting = (await db.execute(select(AutomationSetting).limit(1))).scalar_one_or_none()
+    prop_id = ((auto_setting.ga4_property_id if auto_setting else None) or settings.GA4_PROPERTY_ID or "").strip()
     if not prop_id:
         return {
             "status": "NOT_CONFIGURED",
             "source": "Google Analytics Data API v1beta",
             "synced_at": datetime.now(timezone.utc).isoformat(),
             "metrics": None,
-            "message": "GA4_PROPERTY_ID is not configured on backend.",
+            "property_id": "",
+            "message": "GA4 Property ID is not configured yet (set numeric Property ID in System Safety or Analytics settings).",
         }
 
     st = await gbp_service.get_connection_status(db)

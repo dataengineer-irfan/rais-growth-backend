@@ -15,6 +15,7 @@ from app.models.entities import (
     YouTubeQueueStatus,
 )
 from app.services.meta_service import MetaService
+from app.services.scheduler_service import SchedulerService
 from app.api.routes_youtube import download_drive_video_bytes
 from app.core.config import settings
 
@@ -241,8 +242,15 @@ async def approve_reel(
 
 
 @router.post("/{reel_id}/publish")
-async def publish_reel(reel_id: int, db: AsyncSession = Depends(get_db)):
+async def publish_reel(
+    reel_id: int,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     """Publishes a reel through the real Meta Graph API / YouTube Queue pipeline. Never fabricates success."""
+    await SchedulerService().ensure_publishing_allowed(
+        db, action_label="Reel publish", actor=admin_user, resource_type="REELS_ASSET", resource_id=str(reel_id)
+    )
     rec = (await db.execute(select(ReelsAsset).where(ReelsAsset.id == reel_id))).scalar_one_or_none()
     if not rec:
         raise HTTPException(status_code=404, detail="Reel asset not found")
