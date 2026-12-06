@@ -16,6 +16,7 @@ from app.models.entities import (
     WorkflowExecutionStep,
 )
 from app.services.automation_engine import SUPPORTED_TRIGGERS, automation_engine, compute_next_run_at
+from app.services.scheduler_service import SchedulerService
 
 router = APIRouter(
     prefix="/workflows",
@@ -235,8 +236,25 @@ async def delete_workflow(workflow_id: int, db: AsyncSession = Depends(get_db)):
 
 
 @router.post("/scheduler/tick", dependencies=[Depends(verify_cron_or_admin)])
-async def trigger_scheduler_tick(db: AsyncSession = Depends(get_db)):
+async def trigger_scheduler_tick(
+    caller: str = Depends(verify_cron_or_admin),
+    db: AsyncSession = Depends(get_db),
+):
     """Cron & background worker tick: recovers stale locks and runs all due scheduled workflows safely."""
+    if await SchedulerService().check_kill_switch(db):
+        await SchedulerService().log_blocked_cycle(
+            db,
+            action_label="Workflow scheduler tick",
+            resource_type="WORKFLOW",
+            actor=caller,
+        )
+        return {
+            "status": "HALTED",
+            "recovered_stale": 0,
+            "executed_count": 0,
+            "executions": [],
+            "message": "Emergency kill switch is active. Scheduled workflows paused.",
+        }
     recovered = await automation_engine.recover_stale_executions(db)
     runs = await automation_engine.run_due_scheduled_workflows(db)
     return {
@@ -344,6 +362,13 @@ async def approve_workflow_step(
     admin_user: str = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
 ):
+    await SchedulerService().ensure_publishing_allowed(
+        db,
+        action_label="Workflow step approval dispatch",
+        actor=admin_user,
+        resource_type="WORKFLOW_APPROVAL",
+        resource_id=str(approval_id),
+    )
     try:
         ex = await automation_engine.approve_and_resume(
             db=db,

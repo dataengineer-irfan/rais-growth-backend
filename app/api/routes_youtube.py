@@ -667,6 +667,12 @@ async def run_autopilot_cycle(db: AsyncSession) -> Dict[str, Any]:
     4) When live Google Business Profile API is enabled (USE_MOCK_GBP=False), syncs GBP reviews & due campaign posts.
     """
     if await SchedulerService().check_kill_switch(db):
+        await SchedulerService().log_blocked_cycle(
+            db,
+            action_label="Drive Auto-Pilot publish cycle",
+            resource_type="YOUTUBE_QUEUE",
+            actor="autopilot-cycle",
+        )
         return {
             "status": "HALTED",
             "message": "Emergency kill switch is active. Auto-publish paused.",
@@ -873,10 +879,23 @@ async def trigger_autopilot_run(
         default=False,
         description="Set true for external cron triggers (e.g. cron-job.org) so HTTP responds immediately while publishing runs asynchronously.",
     ),
+    caller: str = Depends(verify_cron_or_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Runs the full hands-free Drive Scan -> AI Hook/Comment Generation -> Multi-Platform Publish cycle."""
     if background:
+        if await SchedulerService().check_kill_switch(db):
+            await SchedulerService().log_blocked_cycle(
+                db,
+                action_label="Background Drive Auto-Pilot cycle",
+                resource_type="YOUTUBE_QUEUE",
+                actor=caller,
+            )
+            return {
+                "status": "SCHEDULED_IN_BACKGROUND",
+                "halted_by_kill_switch": True,
+                "message": "Emergency kill switch is active. Auto-Pilot cycle halted and audited.",
+            }
         lock = _get_autopilot_lock()
         if lock.locked():
             return {

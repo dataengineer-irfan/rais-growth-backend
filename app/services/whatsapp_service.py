@@ -133,6 +133,68 @@ class WhatsAppService:
             ),
         }
 
+    async def list_templates(self, db: AsyncSession) -> List[Dict[str, Any]]:
+        """
+        Fetches actual approved templates from Meta WABA Graph API when connected & waba_id is set.
+        Falls back to clearly labeled local sample presets when WhatsApp Cloud API / WABA ID is not configured.
+        """
+        creds = await self.get_credentials(db)
+        if creds["connected"] and creds.get("waba_id") and creds.get("access_token"):
+            try:
+                async with httpx.AsyncClient(timeout=15.0) as client:
+                    resp = await client.get(
+                        f"{self.GRAPH_BASE}/{creds['waba_id']}/message_templates",
+                        params={
+                            "fields": "name,status,language,category,components",
+                            "limit": 100,
+                        },
+                        headers={"Authorization": f"Bearer {creds['access_token']}"},
+                    )
+                if resp.status_code == 200:
+                    data = resp.json().get("data", [])
+                    meta_templates: List[Dict[str, Any]] = []
+                    for t in data:
+                        components = t.get("components") or []
+                        body_text = next(
+                            (c.get("text", "") for c in components if c.get("type") == "BODY"),
+                            "",
+                        )
+                        meta_templates.append(
+                            {
+                                "name": t.get("name"),
+                                "language": t.get("language") or "en",
+                                "category": t.get("category") or "UTILITY",
+                                "status": t.get("status") or "UNKNOWN",
+                                "source": "meta_graph_api",
+                                "verified": str(t.get("status") or "").upper() == "APPROVED",
+                                "body": body_text,
+                                "components": components,
+                            }
+                        )
+                    return meta_templates
+            except Exception as exc:
+                return [
+                    {
+                        **tpl,
+                        "status": "META_FETCH_ERROR",
+                        "source": "local_unverified_sample",
+                        "verified": False,
+                        "notice": f"Could not fetch live templates from Meta WABA: {exc}",
+                    }
+                    for tpl in WHATSAPP_TEMPLATES
+                ]
+
+        return [
+            {
+                **tpl,
+                "status": "UNVERIFIED_LOCAL_SAMPLE",
+                "source": "local_unverified_sample",
+                "verified": False,
+                "notice": "Connect WhatsApp Cloud API with your WABA ID to sync actual Meta-approved templates.",
+            }
+            for tpl in WHATSAPP_TEMPLATES
+        ]
+
     async def send_text_message(
         self,
         db: AsyncSession,
@@ -142,6 +204,22 @@ class WhatsAppService:
         template_name: Optional[str] = None,
         template_params: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        from app.core.audit import log_audit
+        from app.services.scheduler_service import SchedulerService
+
+        if await SchedulerService().check_kill_switch(db):
+            await SchedulerService().log_blocked_cycle(
+                db,
+                action_label="WhatsApp outbound dispatch",
+                resource_type="WHATSAPP",
+                resource_id=str(lead_id) if lead_id else None,
+            )
+            return {
+                "sent": False,
+                "status": "BLOCKED_BY_KILL_SWITCH",
+                "error": "Emergency kill switch is active. WhatsApp dispatch blocked.",
+            }
+
         norm_phone = _normalize_phone(phone)
         if not norm_phone:
             return {"sent": False, "status": "INVALID_PHONE", "error": "Valid phone number required."}
@@ -188,9 +266,10 @@ class WhatsAppService:
         }
         if template_name:
             tpl_lang = "en"
-            for tpl in WHATSAPP_TEMPLATES:
+            available_templates = await self.list_templates(db)
+            for tpl in available_templates:
                 if tpl["name"] == template_name:
-                    tpl_lang = tpl["language"]
+                    tpl_lang = tpl.get("language") or "en"
                     break
             tpl_obj: Dict[str, Any] = {"name": template_name, "language": {"code": tpl_lang}}
             params = template_params if template_params else ([lead.business_name] if lead and lead.business_name else [])
@@ -234,16 +313,37 @@ class WhatsAppService:
                         )
                     )
                 await db.commit()
+                await log_audit(
+                    db=db,
+                    action="WHATSAPP_MESSAGE_SENT",
+                    resource_type="WHATSAPP",
+                    resource_id=str(msg_rec.id),
+                    details={"phone": norm_phone, "wa_message_id": wa_id, "template": template_name},
+                )
                 return {"sent": True, "status": "SENT", "wa_message_id": wa_id, "message_id": msg_rec.id}
 
             msg_rec.status = "FAILED"
             msg_rec.error_detail = f"Graph API {resp.status_code}: {resp.text[:300]}"
             await db.commit()
+            await log_audit(
+                db=db,
+                action="WHATSAPP_MESSAGE_FAILED",
+                resource_type="WHATSAPP",
+                resource_id=str(msg_rec.id),
+                details={"phone": norm_phone, "error": msg_rec.error_detail},
+            )
             return {"sent": False, "status": "FAILED", "message_id": msg_rec.id, "error": msg_rec.error_detail}
         except Exception as exc:
             msg_rec.status = "FAILED"
             msg_rec.error_detail = str(exc)
             await db.commit()
+            await log_audit(
+                db=db,
+                action="WHATSAPP_MESSAGE_FAILED",
+                resource_type="WHATSAPP",
+                resource_id=str(msg_rec.id),
+                details={"phone": norm_phone, "error": str(exc)},
+            )
             return {"sent": False, "status": "FAILED", "message_id": msg_rec.id, "error": str(exc)}
 
     def verify_webhook_signature(self, raw_body: bytes, signature_header: Optional[str]) -> bool:

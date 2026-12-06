@@ -403,7 +403,17 @@ async def list_inactive_buyers(days: int = 14, db: AsyncSession = Depends(get_db
                 "days_since_interaction": days_idle,
                 "last_interaction_at": ref_dt.isoformat() if ref_dt else None,
             })
-    return {"days_threshold": days, "count": len(inactive), "buyers": inactive}
+    return {
+        "days_threshold": days,
+        "count": len(inactive),
+        "tracking_basis": "CRM_INTERACTIONS_ONLY",
+        "purchase_history_connected": False,
+        "basis_note": (
+            "Computed from CRM B2B lead timestamps (last_interaction_at / created_at), "
+            "not invoice or purchase-order billing history."
+        ),
+        "buyers": inactive,
+    }
 
 
 @router.post("/check-inactive-buyers")
@@ -426,4 +436,15 @@ async def trigger_inactive_buyer_alerts(days: int = 14, db: AsyncSession = Depen
             idempotency_key=f"inactive-{b['id']}-{today_str}",
         )
         triggered += len(runs)
-    return {"days_threshold": days, "inactive_count": res["count"], "workflows_triggered": triggered, "buyers": res["buyers"]}
+    return {
+        "days_threshold": days,
+        "inactive_count": res["count"],
+        "workflows_triggered": triggered,
+        "tracking_basis": "CRM_INTERACTIONS_ONLY",
+        "purchase_history_connected": False,
+        "basis_note": (
+            "Triggered from CRM B2B interaction inactivity (last_interaction_at / created_at), "
+            "not external billing/invoice purchase history."
+        ),
+        "buyers": res["buyers"],
+    }

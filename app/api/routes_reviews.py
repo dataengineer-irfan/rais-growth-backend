@@ -10,6 +10,7 @@ from app.core.security import require_admin
 from app.models.entities import Review, ReviewReplyDraft
 from app.schemas.schemas import ReviewRead, ReviewReplyApproval
 from app.services.review_service import review_service
+from app.services.scheduler_service import SchedulerService
 
 router = APIRouter(
     prefix="/reviews",
@@ -146,17 +147,29 @@ async def create_test_review(
     return {"status": "SUCCESS", "review_id": rev.id}
 
 @router.post("/reply/{draft_id}/approve")
-async def approve_and_publish_reply(draft_id: int, approval_data: ReviewReplyApproval, db: AsyncSession = Depends(get_db)):
+async def approve_and_publish_reply(
+    draft_id: int,
+    approval_data: ReviewReplyApproval,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     """
     MANDATORY 1-CLICK HUMAN APPROVAL WORKFLOW:
-    Explicitly approves and publishes a response to Google Business Profile.
+    Explicitly approves and publishes a response to Google Business Profile (blocked if Kill Switch engaged).
     """
+    await SchedulerService().ensure_publishing_allowed(
+        db,
+        action_label="Google review reply publish",
+        actor=admin_user,
+        resource_type="REVIEW_REPLY",
+        resource_id=str(draft_id),
+    )
     try:
         return await review_service.approve_and_publish_reply(
             db=db,
             draft_id=draft_id,
             custom_reply_text=approval_data.reply_text,
-            approver_name=approval_data.approver_name
+            approver_name=approval_data.approver_name or admin_user,
         )
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))

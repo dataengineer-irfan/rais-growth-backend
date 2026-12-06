@@ -7,7 +7,7 @@ from sqlalchemy import select, update
 from app.models.entities import (
     Campaign, CampaignPost, PublishingJob, PostStatus, AutomationSetting
 )
-from app.core.audit import log_audit
+from app.core.audit import get_audit_actor, log_audit
 from app.services.gbp_service import gbp_service
 
 _WEEKDAY_MAP = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
@@ -38,6 +38,24 @@ class SchedulerService:
                 status_code=423,
                 detail=f"Emergency Kill Switch is engaged — {action_label} is halted. Disengage in System Safety to resume.",
             )
+
+    async def log_blocked_cycle(
+        self,
+        db: AsyncSession,
+        action_label: str,
+        resource_type: str = "AUTOMATION",
+        resource_id: Optional[str] = None,
+        actor: Optional[str] = None,
+    ) -> None:
+        """Records BLOCKED_BY_KILL_SWITCH for halted scheduled/automation cycles."""
+        await log_audit(
+            db=db,
+            action="BLOCKED_BY_KILL_SWITCH",
+            resource_type=resource_type,
+            resource_id=resource_id,
+            actor=actor or get_audit_actor() or "SYSTEM",
+            details={"action_blocked": action_label},
+        )
 
     async def check_kill_switch(self, db: AsyncSession) -> bool:
         """Returns True if emergency kill-switch is active (blocking all publishing)."""
@@ -172,6 +190,11 @@ class SchedulerService:
         """
         # 1. Kill-Switch Check
         if await self.check_kill_switch(db):
+            await self.log_blocked_cycle(
+                db=db,
+                action_label="Scheduled GBP publishing cycle",
+                resource_type="CAMPAIGN_CYCLE",
+            )
             return {
                 "status": "HALTED",
                 "message": "Emergency kill switch is active. Publishing is blocked.",

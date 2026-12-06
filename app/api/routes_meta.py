@@ -385,6 +385,13 @@ async def receive_meta_webhook(request: Request, db: AsyncSession = Depends(get_
                     reply_error = str(exc)
             elif is_halted:
                 reply_error = "Kill Switch active — private auto-reply skipped."
+                await SchedulerService().log_blocked_cycle(
+                    db,
+                    action_label="Meta webhook private auto-reply",
+                    resource_type="META_WEBHOOK",
+                    resource_id=str(external_event_id),
+                    actor="meta-webhook",
+                )
             elif not (creds and creds.get("access_token")):
                 reply_error = "Meta Page Access Token not connected; queued for manual DM reply."
 

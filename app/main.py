@@ -220,6 +220,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+@app.middleware("http")
+async def audit_context_middleware(request, call_next):
+    from app.core.audit import reset_audit_context, set_audit_context
+
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    client_ip = forwarded or (request.client.host if request.client else None)
+    tokens = set_audit_context(actor=None, ip_address=client_ip)
+    try:
+        return await call_next(request)
+    finally:
+        reset_audit_context(tokens)
+
 import os
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse

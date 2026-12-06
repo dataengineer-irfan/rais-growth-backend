@@ -3,7 +3,8 @@ import hmac
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
-from fastapi import Depends, HTTPException, Query, status
+from fastapi import Depends, HTTPException, Query, Request, status
+from app.core.audit import set_audit_context
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 import bcrypt
@@ -74,7 +75,17 @@ def decode_access_token(token: str) -> Optional[dict]:
         return None
 
 
+def _extract_client_ip(request: Optional[Request]) -> Optional[str]:
+    if request is None:
+        return None
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    if forwarded:
+        return forwarded
+    return request.client.host if request.client else None
+
+
 async def require_admin(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
     db: AsyncSession = Depends(get_db),
 ) -> str:
@@ -101,10 +112,13 @@ async def require_admin(
                 detail="Session expired after passkey rotation. Please sign in again.",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-    return str(payload["sub"])
+    actor = str(payload["sub"])
+    set_audit_context(actor=actor, ip_address=_extract_client_ip(request))
+    return actor
 
 
 async def verify_cron_or_admin(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
     cron_key: Optional[str] = Query(default=None),
     background: bool = Query(default=False),
@@ -116,10 +130,14 @@ async def verify_cron_or_admin(
     if credentials is not None and credentials.scheme.lower() == "bearer":
         payload = decode_access_token(credentials.credentials)
         if payload and payload.get("role") == "admin":
-            return str(payload["sub"])
+            actor = str(payload["sub"])
+            set_audit_context(actor=actor, ip_address=_extract_client_ip(request))
+            return actor
 
+    client_ip = _extract_client_ip(request)
     if settings.CRON_SECRET:
         if cron_key and hmac.compare_digest(cron_key, settings.CRON_SECRET):
+            set_audit_context(actor="cron", ip_address=client_ip)
             return "cron"
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -128,6 +146,7 @@ async def verify_cron_or_admin(
         )
 
     if background:
+        set_audit_context(actor="cron-background", ip_address=client_ip)
         return "cron-background"
 
     raise HTTPException(

@@ -88,8 +88,9 @@ async def connect_whatsapp(body: WhatsAppConnectPayload, db: AsyncSession = Depe
 
 
 @router.get("/templates", dependencies=[Depends(require_admin)])
-async def list_whatsapp_templates():
-    return WHATSAPP_TEMPLATES
+async def list_whatsapp_templates(db: AsyncSession = Depends(get_db)):
+    """Returns Meta-approved WABA templates when connected, or explicitly labeled local sample presets."""
+    return await whatsapp_service.list_templates(db)
 
 
 @router.get("/messages", dependencies=[Depends(require_admin)])

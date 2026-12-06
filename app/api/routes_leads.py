@@ -149,7 +149,11 @@ async def delete_lead(
     return {"status": "DELETED", "id": lead_id}
 
 @router.post("/{lead_id}/trigger-review-request", dependencies=[Depends(require_admin)])
-async def trigger_lead_review_request(lead_id: int, db: AsyncSession = Depends(get_db)):
+async def trigger_lead_review_request(
+    lead_id: int,
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
     """
     Automated Post-Order Review Velocity Engine (Google Prominence):
     Generates a personalized WhatsApp dispatch link containing the direct 1-click
@@ -177,6 +181,7 @@ async def trigger_lead_review_request(lead_id: int, db: AsyncSession = Depends(g
         action="REVIEW_REQUEST_DISPATCHED",
         resource_type="LEAD",
         resource_id=str(lead.id),
+        actor=admin_user,
         details={"customer": cust_name, "phone": phone}
     )
 

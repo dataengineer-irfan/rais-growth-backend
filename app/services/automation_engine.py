@@ -276,6 +276,8 @@ class AutomationEngine:
         # 1. Check emergency kill switch
         setting = (await db.execute(select(AutomationSetting).limit(1))).scalar_one_or_none()
         if setting and setting.emergency_kill_switch:
+            from app.core.audit import log_audit
+
             ex = WorkflowExecution(
                 execution_uid=str(uuid.uuid4()),
                 workflow_id=workflow.id,
@@ -291,6 +293,18 @@ class AutomationEngine:
             db.add(ex)
             await db.commit()
             await db.refresh(ex)
+            await log_audit(
+                db=db,
+                action="BLOCKED_BY_KILL_SWITCH",
+                resource_type="WORKFLOW",
+                resource_id=str(workflow.id),
+                actor=trigger_type or "workflow-engine",
+                details={
+                    "workflow_slug": workflow.slug,
+                    "execution_id": ex.id,
+                    "reason": "Blocked by Emergency Kill Switch",
+                },
+            )
             return ex
 
         # 2. Idempotency check
