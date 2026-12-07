@@ -18,5 +18,5 @@ jobs:
       - name: Send Heartbeat & Run Drive Auto-Pilot
         run: |
           echo "Sending keep-alive ping & triggering hands-free Drive auto-publish check..."
-          curl -s -o /dev/null -w "Backend Status: %{http_code}\n" --retry 2 --retry-delay 10 -m 60 https://rais-growth-backend-us.onrender.com/api/v1/google/status
+          curl -s -o /dev/null -w "Backend Status: %{http_code}\n" --retry 2 --retry-delay 10 -m 60 https://rais-growth-backend-us.onrender.com/api/health
           curl -s -X POST -o /dev/null -w "Auto-Pilot Status: %{http_code}\n" --retry 1 --retry-delay 10 -m 60 "https://rais-growth-backend-us.onrender.com/api/v1/youtube/auto-run?background=true"
