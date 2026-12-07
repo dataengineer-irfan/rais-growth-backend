@@ -26,13 +26,12 @@ CORRIDORS = (
     "Kalakada, Mahal, Madanapalle, Kadapa & Rajampet"
 )
 DEFAULT_HASHTAGS = (
-    "#RAISAgencies #Rayachoty #AnnamayyaDistrict #Kadapa #Madanapalle #Kadiri "
-    "#FrozenFoodWholesale #CafeSupplies #FastFoodSupply #QSRKitchen #Shorts"
+    "#RAISAgencies #Rayachoty #FrozenFoodWholesale #CafeSupplies #Shorts"
 )
 
 
 def build_default_first_comment(product_name: str, extra_tags: str = "") -> str:
-    tag_line = f"{DEFAULT_HASHTAGS} {extra_tags}".strip()
+    tag_line = f"#RAISAgencies #Rayachoty #Kadapa #Madanapalle #Kadiri #AnnamayyaDistrict #FrozenFoodWholesale {extra_tags}".strip()
     return (
         f"💬 Comment 'RATES' or tap 1-Tap Hub for Google Maps Pin & Today's Price List ({product_name}): {CONNECT_HUB_URL}\n"
         f"📲 WhatsApp Same-Day Dispatch Orders: +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}\n"
@@ -144,11 +143,8 @@ class VideoAIService:
 
         caption = (
             f"{hook}\n\n"
-            f"💬 Comment 'RATES' for today's wholesale margin sheet or tap 1-Tap Hub:\n"
-            f"📍 Maps Location, Full Catalogue & Order Hub: {CONNECT_HUB_URL}\n"
-            f"📲 Wholesale Trade Orders (WhatsApp / Call): +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}?text=Hi+RAIS+Agencies,+send+wholesale+rates\n"
-            f"🏪 Depot: {DEPOT_ADDRESS}\n"
-            f"🚚 Daily Supply Routes: {CORRIDORS}\n\n"
+            f"Serving cafes, bakeries & fast-food kitchens across Rayachoty & Annamayya District with -18°C cold-chain stock.\n"
+            f"Wholesale Orders & Dispatch: +91 {DEPOT_PHONE} · Link & price list in pinned comment.\n\n"
             f"{DEFAULT_HASHTAGS} {extra_tags}"
         )
         first_comment = build_default_first_comment(prod, extra_tags)
@@ -179,13 +175,28 @@ class VideoAIService:
         title = re.sub(r"\s+", " ", title)[:98]
 
         desc = cls._scrub_b2c_home_copy(str(parsed.get("description") or fb["description"]).strip())
-        if CONNECT_HUB_URL not in desc:
-            desc += f"\n📍 Location Pin, 96-SKU Catalogue & Rate Hub: {CONNECT_HUB_URL}"
+        # Keep main video description free of external URLs & comment-bait (placed in pinned first comment instead)
+        desc = re.sub(r"https?://\S+", "", desc)
+        desc = re.sub(r"[^\n]*\bComment\s*['\"]RATES['\"][^\n]*\n?", "", desc, flags=re.IGNORECASE)
+        desc = re.sub(r"\n{3,}", "\n\n", desc).strip()
         if DEPOT_PHONE not in desc:
-            desc += f"\n📲 Wholesale Orders (WhatsApp): +91 {DEPOT_PHONE} — https://wa.me/91{DEPOT_PHONE}"
+            desc += f"\nWholesale Orders: +91 {DEPOT_PHONE} · Rayachoty Depot"
         if "rayachoty" not in desc.lower():
-            desc += f"\n🏪 {DEPOT_ADDRESS}"
-        if "#shorts" not in desc.lower():
+            desc += " · Annamayya District"
+        raw_desc_tags = re.findall(r"#[A-Za-z0-9_]+", desc)
+        if len(raw_desc_tags) > 6:
+            body_clean = re.sub(r"#[A-Za-z0-9_]+", "", desc)
+            body_clean = re.sub(r"\n{3,}", "\n\n", body_clean).strip()
+            kept_tags: List[str] = []
+            for t in raw_desc_tags:
+                if all(t.lower() != x.lower() for x in kept_tags):
+                    kept_tags.append(t)
+            if all(t.lower() != "#shorts" for t in kept_tags):
+                kept_tags = kept_tags[:4] + ["#Shorts"]
+            else:
+                kept_tags = kept_tags[:5]
+            desc = f"{body_clean}\n\n{' '.join(kept_tags)}"
+        elif "#shorts" not in desc.lower():
             desc += f"\n\n{DEFAULT_HASHTAGS}" if "#" not in desc else " #Shorts"
 
         first_comment = cls._scrub_b2c_home_copy(str(parsed.get("first_comment") or "").strip())
@@ -351,14 +362,16 @@ class VideoAIService:
 
         prompt = (
             "Watch this B2B wholesale promotional video uploaded for RAIS Agencies (Rayachoty, Annamayya District, Andhra Pradesh) "
-            "and write high-converting B2B metadata for YouTube Shorts, Instagram Reels, and Facebook Reels.\n\n"
+            "and write high-retention organic metadata for YouTube Shorts, Instagram Reels, and Facebook Reels.\n\n"
             "STRICT TARGET AUDIENCE: Cafe owners, fast-food centers, pizzerias, bakeries, shawarma counters, and caterers across "
             f"{CORRIDORS}.\n"
-            "CRITICAL B2B RULES:\n"
-            "1. NEVER write household/consumer phrases like 'at Home', 'home party', or 'family dinner'. Always frame for commercial kitchen profit & wholesale margin.\n"
-            "2. Put any exact ₹ price, pack size (e.g. '2.5 KG', '₹6.20/box', '₹299'), or cost comparison shown/spoken in the video at the VERY START of video_title.\n"
-            "3. Never include the raw numeric filename.\n\n"
-            "Verified business facts to include cleanly:\n"
+            "CRITICAL ORGANIC REACH RULES:\n"
+            "1. NEVER write household/consumer phrases like 'at Home', 'home party', or 'family dinner'. Always speak to commercial kitchens.\n"
+            "2. Avoid generic banner-ad phrasing like 'Up to 60% Off MRP' in the opening words — lead with visual crunch/cheese pull/kitchen yield or specific wholesale pack price/profit when genuinely shown in the video.\n"
+            "3. Keep 'video_title' concise and natural (<=75 chars) without stuffing '#Shorts' unless needed naturally.\n"
+            "4. Keep 'description' SHORT (2-4 punchy lines matching the video language + Wholesale Desk +91 9347453135 Rayachoty + ONLY 4-5 relevant hashtags). DO NOT include URLs (no github.io/wa.me links) and DO NOT write 'Comment RATES' inside description — put those links and CTAs inside 'first_comment' so platforms don't suppress reach.\n"
+            "5. Never include the raw numeric filename.\n\n"
+            "Verified business facts to include cleanly inside first_comment:\n"
             f"- Business: RAIS Agencies\n"
             f"- Address: {DEPOT_ADDRESS}\n"
             f"- Verified WhatsApp Order Phone: {DEPOT_PHONE} (ALWAYS use {DEPOT_PHONE})\n"
@@ -368,9 +381,9 @@ class VideoAIService:
             "{\n"
             '  "product_sku": "short code like VEG-001, DAIRY-004, NONVEG-001, PACKAGING-001, or RAIS-B2B",\n'
             '  "product_name": "exact product, pack weight & brand seen/heard in the video",\n'
-            '  "video_title": "scroll-stopping B2B hook under 90 chars leading with ₹ price/margin + Cafe/Wholesale + #Shorts",\n'
-            '  "description": "punchy Telugu & English B2B hook + wholesale price/margin benefit + Comment \'RATES\' CTA + 1-Tap Hub ' + CONNECT_HUB_URL + ' + WhatsApp https://wa.me/919347453135 + depot address + regional tags (#Rayachoty #Kadapa #Madanapalle #Kadiri #AnnamayyaDistrict #Shorts)",\n'
-            '  "first_comment": "Comment \'RATES\' CTA + 1-Tap Google Maps Location & Catalogue link ' + CONNECT_HUB_URL + ' + WhatsApp 9347453135 + Rayachoty depot pin + local hashtags",\n'
+            '  "video_title": "natural high-retention B2B hook under 75 chars (no URLs, no generic Up-to-X%-Off ad spam)",\n'
+            '  "description": "2-4 punchy lines matching video speech (Telugu or English) + Wholesale Desk: +91 9347453135 (Rayachoty) + max 5 hashtags (#RAISAgencies #Rayachoty ... #Shorts). NO URLs and NO Comment RATES inside description.",\n'
+            '  "first_comment": "Comment \'RATES\' CTA + 1-Tap Google Maps Location & Catalogue link ' + CONNECT_HUB_URL + ' + WhatsApp https://wa.me/919347453135 + Rayachoty depot pin + local hashtags",\n'
             '  "tags": "comma,separated,youtube,tags,including,Shorts,Rayachoty"\n'
             "}"
         )

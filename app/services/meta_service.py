@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import re
 import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
@@ -404,26 +405,73 @@ class MetaService:
             raise ValueError("Facebook Page ID and Meta Page Access Token are required.")
 
         async def _run(http: httpx.AsyncClient) -> Dict[str, Optional[str]]:
-            upload_resp = await http.post(
-                f"{cls.GRAPH_VIDEO_BASE}/{page_id}/videos",
-                data={
-                    "title": (title or "RAIS Agencies Wholesale Update")[:255],
-                    "description": (description or "")[:5000],
-                    "access_token": token,
-                },
-                files={
-                    "source": (filename or "rais_promo_video.mp4", video_bytes, "video/mp4")
-                },
-            )
-            if upload_resp.status_code != 200:
-                raise ValueError(
-                    f"Facebook Page video upload failed ({upload_resp.status_code}): {cls._extract_graph_error(upload_resp)}"
-                )
-            video_id = upload_resp.json().get("id")
-            if not video_id:
-                raise ValueError("Facebook video upload response missing video ID.")
+            video_id: Optional[str] = None
+            reel_uploaded = False
 
-            fb_url = f"https://www.facebook.com/{page_id}/videos/{video_id}"
+            # Prefer native Facebook Reels 3-step API (distributes in FB Reels discovery feed instead of Page feed).
+            try:
+                start_resp = await http.post(
+                    f"{cls.GRAPH_BASE}/{page_id}/video_reels",
+                    data={"upload_phase": "start", "access_token": token},
+                )
+                if start_resp.status_code == 200:
+                    start_data = start_resp.json()
+                    cand_id = start_data.get("video_id")
+                    upload_url = start_data.get("upload_url")
+                    if cand_id and upload_url:
+                        bin_resp = await http.post(
+                            upload_url,
+                            headers={
+                                "Authorization": f"OAuth {token}",
+                                "offset": "0",
+                                "file_size": str(len(video_bytes)),
+                                "Content-Type": "application/octet-stream",
+                            },
+                            content=video_bytes,
+                        )
+                        if bin_resp.status_code in (200, 201):
+                            finish_resp = await http.post(
+                                f"{cls.GRAPH_BASE}/{page_id}/video_reels",
+                                data={
+                                    "upload_phase": "finish",
+                                    "video_id": str(cand_id),
+                                    "video_state": "PUBLISHED",
+                                    "description": (description or "")[:2200],
+                                    "access_token": token,
+                                },
+                            )
+                            if finish_resp.status_code == 200:
+                                video_id = str(cand_id)
+                                reel_uploaded = True
+            except Exception:
+                video_id = None
+                reel_uploaded = False
+
+            if not video_id:
+                upload_resp = await http.post(
+                    f"{cls.GRAPH_VIDEO_BASE}/{page_id}/videos",
+                    data={
+                        "title": (title or "RAIS Agencies Wholesale Update")[:255],
+                        "description": (description or "")[:5000],
+                        "access_token": token,
+                    },
+                    files={
+                        "source": (filename or "rais_promo_video.mp4", video_bytes, "video/mp4")
+                    },
+                )
+                if upload_resp.status_code != 200:
+                    raise ValueError(
+                        f"Facebook Page video upload failed ({upload_resp.status_code}): {cls._extract_graph_error(upload_resp)}"
+                    )
+                video_id = upload_resp.json().get("id")
+                if not video_id:
+                    raise ValueError("Facebook video upload response missing video ID.")
+
+            fb_url = (
+                f"https://www.facebook.com/reel/{video_id}/"
+                if reel_uploaded
+                else f"https://www.facebook.com/{page_id}/videos/{video_id}"
+            )
             link_resp = await http.get(
                 f"{cls.GRAPH_BASE}/{video_id}",
                 params={"fields": "permalink_url", "access_token": token},
@@ -450,15 +498,33 @@ class MetaService:
     def build_meta_caption(cls, item: Any) -> str:
         desc = (getattr(item, "description", "") or "").strip()
         title = (getattr(item, "video_title", "") or getattr(item, "product_name", "") or "").strip()
-        if title and title.lower() not in desc.lower():
-            base = f"{title}\n\n{desc}".strip()
+        title = re.sub(r"\s*#shorts\b", "", title, flags=re.IGNORECASE).strip()
+        # Keep main Meta Reels captions clean (no external URLs / engagement bait / #Shorts spam that hurt discovery)
+        desc = re.sub(r"https?://\S+", "", desc)
+        desc = re.sub(r"[^\n]*\bComment\s*['\"]RATES['\"][^\n]*\n?", "", desc, flags=re.IGNORECASE)
+        desc = re.sub(r"[^\n]*(?:1-?Tap\s+Hub|Maps\s+Location[^:\n]*:|Full\s+Catalogue\s*&\s*Rate\s+Hub[^:\n]*:|Supplying\s+to\s*:)[^\n]*\n?", "", desc, flags=re.IGNORECASE)
+        desc = re.sub(r"\s*#shorts\b", "", desc, flags=re.IGNORECASE)
+        # Extract & cap hashtags to <= 5 high-signal tags while keeping the hook text readable
+        raw_tags = re.findall(r"#[A-Za-z0-9_]+", desc)
+        body_no_tags = re.sub(r"#[A-Za-z0-9_]+", "", desc)
+        body_no_tags = re.sub(r"\n{3,}", "\n\n", body_no_tags).strip(" \n|:-")
+
+        if title and title.lower() not in body_no_tags.lower():
+            base = f"{title}\n\n{body_no_tags}".strip()
         else:
-            base = desc or title
+            base = body_no_tags or title
+
         if "9347453135" not in base:
-            base += "\n\nRAIS Agencies | Beside Indel Money Bank, Rayachoty | Wholesale WhatsApp: 9347453135"
-        if "#RAISAgencies" not in base:
-            base += "\n#RAISAgencies #Rayachoty #WholesaleFrozenFoods #CafeSupply"
-        return base[:2200]
+            base += "\n\nWholesale Trade Desk: +91 9347453135 · Rayachoty"
+
+        deduped_tags: List[str] = []
+        for t in raw_tags:
+            if all(t.lower() != x.lower() for x in deduped_tags):
+                deduped_tags.append(t)
+        if not deduped_tags:
+            deduped_tags = ["#RAISAgencies", "#Rayachoty", "#FrozenFoodWholesale", "#CafeSupplies", "#FoodService"]
+        tag_block = " ".join(deduped_tags[:5])
+        return f"{base}\n\n{tag_block}"[:2200]
 
     @classmethod
     async def publish_queue_item(
@@ -544,6 +610,13 @@ class MetaService:
                 item.fb_status = "FAILED"
                 item.fb_error = str(exc)
                 errors.append(f"Facebook: {exc}")
+
+        try:
+            from app.api.routes_meta import evict_media_stream_cache
+
+            evict_media_stream_cache(getattr(item, "drive_file_id", None))
+        except Exception:
+            pass
 
         await db.commit()
         await db.refresh(item)

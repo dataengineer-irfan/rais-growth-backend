@@ -1,6 +1,8 @@
 import asyncio
 import datetime
+import gc
 import json
+import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 from weakref import WeakKeyDictionary
@@ -9,9 +11,9 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, delete
 from app.core.config import settings
-from app.core.database import AsyncSessionLocal, get_db
+from app.core.database import AsyncSessionLocal, get_db, wait_for_db_ready
 from app.core.security import encrypt_token, require_admin, verify_cron_or_admin
-from app.models.entities import YouTubeQueueItem, YouTubeDriveSetting, YouTubeQueueStatus, GoogleConnection
+from app.models.entities import IntegrationSyncLog, YouTubeQueueItem, YouTubeDriveSetting, YouTubeQueueStatus, GoogleConnection
 from app.schemas.schemas import (
     YouTubeQueueItemRead,
     YouTubeQueueItemUpdate,
@@ -265,18 +267,48 @@ async def delete_queue_item(item_id: int, db: AsyncSession = Depends(get_db)):
     return {"status": "DELETED", "id": item_id, "message": "Queue item removed."}
 
 
+_VIDEO_EXTENSIONS = (".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".3gp")
+
+
+def _is_video_drive_file(file_meta: Dict[str, Any]) -> bool:
+    mime = str(file_meta.get("mimeType") or "").lower()
+    name = str(file_meta.get("name") or "").lower()
+    if mime.startswith("video/"):
+        return True
+    if mime == "application/vnd.google-apps.shortcut":
+        target_mime = str((file_meta.get("shortcutDetails") or {}).get("targetMimeType") or "").lower()
+        return target_mime.startswith("video/") or name.endswith(_VIDEO_EXTENSIONS)
+    return name.endswith(_VIDEO_EXTENSIONS)
+
+
+async def _log_drive_sync(
+    db: AsyncSession,
+    status: str,
+    items_processed: int = 0,
+    error_message: Optional[str] = None,
+) -> None:
+    try:
+        db.add(
+            IntegrationSyncLog(
+                integration="GOOGLE_DRIVE",
+                status=status,
+                items_processed=items_processed,
+                error_message=error_message[:500] if error_message else None,
+            )
+        )
+        await db.commit()
+    except Exception:
+        pass
+
+
 @router.post("/sync-drive", response_model=YouTubeSyncResult, dependencies=[Depends(require_admin)])
 async def sync_google_drive(db: AsyncSession = Depends(get_db)):
     """
     Scans the configured Google Drive folder via Google Drive API v3 for MP4/MOV/WEBM files
-    and enqueues new items for YouTube publishing.
+    (including shortcuts, Shared Drives, and octet-stream video uploads) and enqueues new items.
     """
     setting = (await db.execute(select(YouTubeDriveSetting).limit(1))).scalar_one_or_none()
     folder_id = setting.folder_id if setting and setting.folder_id else DEFAULT_DRIVE_FOLDER_ID
-
-    if setting:
-        setting.last_synced_at = datetime.datetime.now(datetime.timezone.utc)
-        await db.commit()
 
     token, has_scopes = await _get_drive_youtube_token(db)
     queued_items = list((await db.execute(select(YouTubeQueueItem).where(YouTubeQueueItem.status == YouTubeQueueStatus.QUEUED))).scalars().all())
@@ -295,25 +327,43 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
     new_added = 0
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.get(
-                "https://www.googleapis.com/drive/v3/files",
-                headers={"Authorization": f"Bearer {token}"},
-                params={
-                    "q": f"'{folder_id}' in parents and trashed = false and mimeType contains 'video/'",
-                    "fields": "files(id, name, description, mimeType, size, createdTime)",
-                    "orderBy": "createdTime asc"
+            files: List[Dict[str, Any]] = []
+            page_token: Optional[str] = None
+            for _ in range(5):
+                params = {
+                    "q": f"'{folder_id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'",
+                    "fields": "nextPageToken, files(id, name, description, mimeType, size, createdTime, shortcutDetails(targetId, targetMimeType))",
+                    "orderBy": "createdTime asc",
+                    "pageSize": "100",
+                    "supportsAllDrives": "true",
+                    "includeItemsFromAllDrives": "true",
                 }
-            )
-            if resp.status_code != 200:
-                err_detail = resp.text[:250]
-                return YouTubeSyncResult(
-                    status="ERROR",
-                    new_videos_found=0,
-                    total_queued=len(queued_items),
-                    message=f"Google Drive API error ({resp.status_code}): {err_detail}"
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(
+                    "https://www.googleapis.com/drive/v3/files",
+                    headers={"Authorization": f"Bearer {token}"},
+                    params=params,
                 )
+                if resp.status_code != 200:
+                    err_detail = resp.text[:250]
+                    await _log_drive_sync(db, status="ERROR", items_processed=0, error_message=f"HTTP {resp.status_code}: {err_detail}")
+                    return YouTubeSyncResult(
+                        status="ERROR",
+                        new_videos_found=0,
+                        total_queued=len(queued_items),
+                        message=f"Google Drive API error ({resp.status_code}): {err_detail}"
+                    )
+                payload_json = resp.json()
+                files.extend(payload_json.get("files", []))
+                page_token = payload_json.get("nextPageToken")
+                if not page_token:
+                    break
 
-            files = resp.json().get("files", [])
+            if setting:
+                setting.last_synced_at = datetime.datetime.now(datetime.timezone.utc)
+                await db.commit()
+
             existing_ids = set(
                 (await db.execute(select(YouTubeQueueItem.drive_file_id))).scalars().all()
             )
@@ -321,7 +371,11 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
             gemini_key = await VideoAIService.resolve_gemini_key(db)
 
             for f in files:
+                if not _is_video_drive_file(f):
+                    continue
                 fid = f.get("id")
+                if str(f.get("mimeType") or "") == "application/vnd.google-apps.shortcut":
+                    fid = (f.get("shortcutDetails") or {}).get("targetId") or fid
                 fname = f.get("name", "promo_video.mp4")
                 fdesc = f.get("description") or ""
                 try:
@@ -335,7 +389,7 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
                 if gemini_key and (fsize == 0 or fsize <= VideoAIService.MAX_FILES_API_BYTES):
                     try:
                         dl = await client.get(
-                            f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media",
+                            f"https://www.googleapis.com/drive/v3/files/{fid}?alt=media&supportsAllDrives=true",
                             headers={"Authorization": f"Bearer {token}"},
                             timeout=60.0,
                         )
@@ -350,6 +404,7 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
                     video_bytes=video_bytes,
                     gemini_api_key=gemini_key,
                 )
+                video_bytes = None
                 item = YouTubeQueueItem(
                     drive_file_id=fid,
                     file_name=fname,
@@ -368,7 +423,10 @@ async def sync_google_drive(db: AsyncSession = Depends(get_db)):
                 new_added += 1
 
             await db.commit()
+            if new_added > 0:
+                await _log_drive_sync(db, status="SUCCESS", items_processed=new_added)
     except Exception as e:
+        await _log_drive_sync(db, status="ERROR", items_processed=0, error_message=str(e))
         return YouTubeSyncResult(
             status="ERROR",
             new_videos_found=0,
@@ -428,15 +486,18 @@ async def _upload_drive_file_to_youtube(item: YouTubeQueueItem, db: AsyncSession
     yt_desc = (item.description or "").replace("->", "—").replace("<", "").replace(">", "")
     if "#shorts" not in yt_desc.lower():
         yt_desc = f"{yt_desc.rstrip()}\n\n#Shorts #Rayachoty #FrozenFoodWholesale"
+    has_telugu = bool(re.search(r"[\u0C00-\u0C7F]", f"{yt_title} {yt_desc}"))
+    snippet_meta: Dict[str, Any] = {
+        "title": yt_title,
+        "description": yt_desc[:4900],
+        "tags": tag_list[:10],
+        "categoryId": "26",
+        "defaultLanguage": "te" if has_telugu else "en",
+    }
+    if has_telugu:
+        snippet_meta["defaultAudioLanguage"] = "te"
     metadata = {
-        "snippet": {
-            "title": yt_title,
-            "description": yt_desc[:4900],
-            "tags": tag_list[:15],
-            "categoryId": "26",
-            "defaultLanguage": "te",
-            "defaultAudioLanguage": "te",
-        },
+        "snippet": snippet_meta,
         "status": {
             "privacyStatus": "public",
             "selfDeclaredMadeForKids": False
@@ -757,7 +818,8 @@ async def run_autopilot_cycle(db: AsyncSession) -> Dict[str, Any]:
 
     published_items: List[Dict[str, Any]] = []
     errors: List[str] = []
-    max_per_cycle = len(all_items) if auto_immediate else 1
+    # Publish at most 1 video per cycle so Render Free 512MB RAM avoids OOM and Shorts/Reels aren't flood-posted back-to-back.
+    max_per_cycle = 1
     now_utc = datetime.datetime.now(datetime.timezone.utc)
 
     def _is_transient_recent_failure(status_val: Any, err_text: Optional[str], created_at: Optional[datetime.datetime]) -> bool:
@@ -795,6 +857,7 @@ async def run_autopilot_cycle(db: AsyncSession) -> Dict[str, Any]:
         if outcome["errors"]:
             errors.extend([f"#{item.id}: {e}" for e in outcome["errors"]])
         if len(published_items) >= max_per_cycle:
+            gc.collect()
             break
 
     # Also process any scheduled ReelsAsset rows whose scheduled_for <= now
@@ -866,11 +929,40 @@ async def _run_autopilot_locked(db: AsyncSession) -> Dict[str, Any]:
 
 
 async def _run_autopilot_background_task() -> None:
+    from app.main import _record_worker_heartbeat
+
+    logger = logging.getLogger("rais.autopilot")
     try:
+        await wait_for_db_ready()
+        started = datetime.datetime.now(datetime.timezone.utc)
         async with AsyncSessionLocal() as bg_db:
-            await _run_autopilot_locked(bg_db)
-    except Exception:
-        pass
+            await _record_worker_heartbeat(bg_db, status="RUNNING", started_at=started)
+            res = await _run_autopilot_locked(bg_db)
+            fin_status = "HALTED" if (res or {}).get("status") == "HALTED" else ("ERROR" if (res or {}).get("status") == "ERROR" else "OK")
+            errs = (res or {}).get("errors") or []
+            await _record_worker_heartbeat(
+                bg_db,
+                status=fin_status,
+                finished_at=datetime.datetime.now(datetime.timezone.utc),
+                summary={
+                    "autopilot_status": (res or {}).get("status"),
+                    "new_videos": (res or {}).get("new_videos_found", 0),
+                    "published_count": (res or {}).get("published_count", 0),
+                },
+                error="; ".join(errs)[:900] if errs else None,
+            )
+    except Exception as exc:
+        logger.exception("[Auto-Pilot] Background /auto-run failed")
+        try:
+            async with AsyncSessionLocal() as err_db:
+                await _record_worker_heartbeat(
+                    err_db,
+                    status="ERROR",
+                    finished_at=datetime.datetime.now(datetime.timezone.utc),
+                    error=str(exc),
+                )
+        except Exception:
+            pass
 
 
 @router.api_route("/auto-run", methods=["GET", "POST"], dependencies=[Depends(verify_cron_or_admin)])

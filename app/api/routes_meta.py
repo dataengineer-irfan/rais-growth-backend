@@ -62,8 +62,18 @@ async def disconnect_meta_account(db: AsyncSession = Depends(get_db)):
 
 
 # Short-lived cache prevents repeated Drive downloads + ffmpeg remuxing when Meta issues HEAD + Range GETs.
+# Kept at max 1 clip (180s TTL) to stay well within Render Free 512MB RAM during concurrent YT/FB uploads.
 _MEDIA_STREAM_CACHE: Dict[Tuple[str, int], Tuple[float, bytes]] = {}
-_MEDIA_CACHE_TTL_SECONDS = 300
+_MEDIA_CACHE_TTL_SECONDS = 180
+
+
+def evict_media_stream_cache(drive_file_id: Optional[str] = None) -> None:
+    """Explicitly frees cached normalized MP4 bytes once Meta Reels ingestion completes."""
+    if not drive_file_id:
+        _MEDIA_STREAM_CACHE.clear()
+        return
+    for k in [key for key in list(_MEDIA_STREAM_CACHE.keys()) if key[0] == drive_file_id]:
+        _MEDIA_STREAM_CACHE.pop(k, None)
 
 
 def _remux_mp4_strip_edit_lists(video_bytes: bytes) -> bytes:
@@ -150,8 +160,7 @@ async def _get_normalized_meta_video(drive_file_id: str, db: AsyncSession) -> by
         return cached[1]
 
     normalized = await asyncio.to_thread(_remux_mp4_strip_edit_lists, raw_bytes)
-    if len(_MEDIA_STREAM_CACHE) >= 2:
-        _MEDIA_STREAM_CACHE.clear()
+    _MEDIA_STREAM_CACHE.clear()
     _MEDIA_STREAM_CACHE[cache_key] = (now, normalized)
     return normalized
 
