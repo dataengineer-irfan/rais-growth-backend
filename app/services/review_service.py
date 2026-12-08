@@ -1,5 +1,6 @@
 from datetime import datetime, timezone
 import json
+import logging
 from typing import Dict, Any, List, Optional
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -9,6 +10,8 @@ from app.core.audit import log_audit
 from app.core.config import settings
 from app.services.gbp_service import gbp_service
 from app.services.video_ai_service import VideoAIService
+
+logger = logging.getLogger("rais.reviews")
 
 class ReviewService:
     """Customer Review Automation with Mandatory Explicit Human Approval Gate."""
@@ -29,15 +32,45 @@ class ReviewService:
 
         return {"sentiment": sentiment, "is_complaint": is_complaint}
 
-    async def sync_reviews_from_gbp(self, db: AsyncSession, location_id: Optional[str] = None) -> int:
-        """Fetches reviews from GBP and generates pending response drafts."""
+    async def sync_reviews_with_diagnostics(self, db: AsyncSession, location_id: Optional[str] = None) -> Dict[str, Any]:
+        """Fetches reviews from GBP v4 API, imports new reviews/drafts, and surfaces explicit API errors."""
         status = await gbp_service.get_connection_status(db=db)
         if not status.get("connected"):
-            # Never fabricate reviews when unconnected
-            return 0
+            return {
+                "ok": False,
+                "status": status.get("status", "NOT_CONNECTED"),
+                "new_reviews_synced": 0,
+                "updated_existing": 0,
+                "http_status": None,
+                "error": status.get("message") or "Google Business Profile is not connected.",
+                "message": status.get("message") or "Google Business Profile is not connected.",
+            }
 
-        raw_reviews = await gbp_service.list_reviews(location_id=location_id, db=db)
+        if "list_reviews" in gbp_service.__dict__:
+            raw_reviews = await gbp_service.list_reviews(location_id=location_id, db=db)
+        else:
+            fetch_res = await gbp_service.list_reviews_with_status(location_id=location_id, db=db)
+            if not fetch_res.get("ok"):
+                err_msg = fetch_res.get("error") or "Google Business Profile Reviews API request failed."
+                logger.warning(
+                    "GBP review sync failed (%s, HTTP %s): %s",
+                    fetch_res.get("status"),
+                    fetch_res.get("http_status"),
+                    err_msg,
+                )
+                return {
+                    "ok": False,
+                    "status": fetch_res.get("status") or "API_ERROR",
+                    "new_reviews_synced": 0,
+                    "updated_existing": 0,
+                    "http_status": fetch_res.get("http_status"),
+                    "error": err_msg,
+                    "message": err_msg,
+                }
+            raw_reviews = fetch_res.get("reviews") or []
+
         imported_count = 0
+        updated_count = 0
 
         rating_map = {
             "ONE": 1, "TWO": 2, "THREE": 3, "FOUR": 4, "FIVE": 5,
@@ -82,7 +115,8 @@ class ReviewService:
                 except Exception:
                     pass
 
-            has_reply = bool(r.get("reviewReply") or r.get("review_reply"))
+            review_reply = r.get("reviewReply") or r.get("review_reply")
+            has_reply = bool(review_reply)
 
             if not existing:
                 analysis = self.classify_sentiment(rating_val, comment_text)
@@ -115,8 +149,27 @@ class ReviewService:
 
                 imported_count += 1
             else:
-                if has_reply and not existing.has_replied:
-                    existing.has_replied = True
+                if has_reply:
+                    changed = False
+                    if not existing.has_replied:
+                        existing.has_replied = True
+                        changed = True
+                    open_drafts = (
+                        await db.execute(
+                            select(ReviewReplyDraft).where(ReviewReplyDraft.review_id == existing.id)
+                        )
+                    ).scalars().all()
+                    reply_comment = review_reply.get("comment") if isinstance(review_reply, dict) else None
+                    for d in open_drafts:
+                        if not d.is_approved or d.status == ReplyStatus.PENDING_APPROVAL.value:
+                            d.is_approved = True
+                            d.status = ReplyStatus.PUBLISHED_TO_GOOGLE.value
+                            d.published_at = d.published_at or datetime.now(timezone.utc)
+                            if reply_comment:
+                                d.reply_english = reply_comment
+                            changed = True
+                    if changed:
+                        updated_count += 1
 
         await db.commit()
         if imported_count > 0:
@@ -129,7 +182,20 @@ class ReviewService:
                 )
             except Exception:
                 pass
-        return imported_count
+        return {
+            "ok": True,
+            "status": "SUCCESS",
+            "new_reviews_synced": imported_count,
+            "updated_existing": updated_count,
+            "http_status": 200,
+            "error": None,
+            "message": f"Synced reviews with Google Business Profile ({imported_count} new imported, {updated_count} updated).",
+        }
+
+    async def sync_reviews_from_gbp(self, db: AsyncSession, location_id: Optional[str] = None) -> int:
+        """Fetches reviews from GBP and generates pending response drafts."""
+        res = await self.sync_reviews_with_diagnostics(db=db, location_id=location_id)
+        return int(res.get("new_reviews_synced") or 0)
 
     def generate_response_draft(self, review: Review) -> Dict[str, str]:
         """

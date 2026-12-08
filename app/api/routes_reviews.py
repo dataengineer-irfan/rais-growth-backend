@@ -2,9 +2,11 @@ from typing import List, Dict, Any, Optional
 import urllib.parse
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
+from app.core.audit import log_audit
 from app.core.database import get_db
 from app.core.security import require_admin
 from app.models.entities import Review, ReviewReplyDraft
@@ -130,10 +132,47 @@ async def seed_authentic_reviews_endpoint(db: AsyncSession = Depends(get_db)):
     return {"status": "SUCCESS", "seeded_reviews_count": len(reviews)}
 
 @router.post("/sync")
-async def sync_reviews(db: AsyncSession = Depends(get_db)):
-    """Sync latest reviews from Google Business Profile and generate response drafts."""
-    count = await review_service.sync_reviews_from_gbp(db)
-    return {"status": "SUCCESS", "new_reviews_synced": count}
+async def sync_reviews(
+    admin_user: str = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    """Sync latest reviews from Google Business Profile and surface upstream Google v4 API errors."""
+    result = await review_service.sync_reviews_with_diagnostics(db)
+    if not result.get("ok"):
+        err_msg = result.get("message") or result.get("error") or "Google Business Profile review sync failed."
+        await log_audit(
+            db=db,
+            action="GBP_REVIEW_SYNC_FAILED",
+            resource_type="REVIEW",
+            actor=admin_user,
+            details={
+                "status": result.get("status"),
+                "http_status": result.get("http_status"),
+                "error": err_msg[:300],
+            },
+        )
+        await db.commit()
+        http_code = (
+            400
+            if result.get("status") in ("MOCK_MODE", "NOT_CONFIGURED", "NOT_CONNECTED", "NO_LOCATION")
+            else 502
+        )
+        return JSONResponse(
+            status_code=http_code,
+            content={
+                "detail": err_msg,
+                "status": result.get("status"),
+                "http_status": result.get("http_status"),
+                "new_reviews_synced": 0,
+                "message": err_msg,
+            },
+        )
+    return {
+        "status": "SUCCESS",
+        "new_reviews_synced": result.get("new_reviews_synced", 0),
+        "updated_existing": result.get("updated_existing", 0),
+        "message": result.get("message"),
+    }
 
 @router.post("/test-review")
 async def create_test_review(

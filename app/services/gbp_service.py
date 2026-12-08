@@ -779,6 +779,168 @@ class GBPService:
 
         raise NotImplementedError("Live Google API credentials not authorized. Cannot publish to Google.")
 
+    @staticmethod
+    def _parse_google_api_error(resp: httpx.Response) -> str:
+        """Extracts a concise readable error message from Google API JSON or HTML responses."""
+        try:
+            err_obj = (resp.json() or {}).get("error")
+            if isinstance(err_obj, dict):
+                parts = [str(p).strip() for p in (err_obj.get("status"), err_obj.get("message")) if p]
+                if parts:
+                    return ": ".join(parts)[:300]
+        except Exception:
+            pass
+        text = (resp.text or "").strip()
+        lower = text.lower()
+        if lower.startswith("<!doctype") or "<html" in lower[:200]:
+            return (
+                f"HTTP {resp.status_code} HTML error from Google API "
+                "(mybusiness.googleapis.com v4 endpoint unavailable or not approved for this project)."
+            )
+        return (text[:250] or f"HTTP {resp.status_code}")
+
+    async def list_reviews_with_status(
+        self,
+        location_id: Optional[str] = None,
+        db: Optional[AsyncSession] = None,
+        client: Optional[httpx.AsyncClient] = None
+    ) -> Dict[str, Any]:
+        """Retrieves live reviews from Google Business Profile API v4 with explicit failure diagnostics."""
+        if self.is_mock:
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "MOCK_MODE",
+                "http_status": None,
+                "error": "USE_MOCK_GBP=True (mock mode active; live Google reviews disabled).",
+            }
+        if not bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET):
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "NOT_CONFIGURED",
+                "http_status": None,
+                "error": "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET not configured on backend.",
+            }
+        if db is None:
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "NOT_CONNECTED",
+                "http_status": None,
+                "error": "Database session unavailable for Google OAuth lookup.",
+            }
+
+        token = await self.get_valid_access_token(db, client=client)
+        if not token:
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "NOT_CONNECTED",
+                "http_status": None,
+                "error": "Google OAuth access token missing or expired. Reconnect Google Business Profile.",
+            }
+
+        stmt = select(GoogleConnection).order_by(GoogleConnection.id.desc()).limit(1)
+        res = await db.execute(stmt)
+        conn = res.scalar_one_or_none()
+        if not conn or not conn.account_id:
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "NOT_CONNECTED",
+                "http_status": None,
+                "error": "No authorized Google Business Profile account_id linked.",
+            }
+
+        target_account = conn.account_id
+        target_location = location_id or conn.location_id
+        if not target_location:
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "NO_LOCATION",
+                "http_status": None,
+                "error": "No authorized Google Business Profile location_id linked.",
+            }
+
+        acc_clean = target_account if target_account.startswith("accounts/") else f"accounts/{target_account}"
+        loc_clean = target_location if target_location.startswith("locations/") else f"locations/{target_location}"
+
+        active_url = f"https://mybusiness.googleapis.com/v4/{acc_clean}/{loc_clean}/reviews"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+        should_close = False
+        if client is None:
+            client = httpx.AsyncClient(timeout=15.0)
+            should_close = True
+
+        try:
+            all_reviews: List[Dict[str, Any]] = []
+            page_token: Optional[str] = None
+            for page_idx in range(5):
+                params: Dict[str, str] = {"pageSize": "50"}
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(active_url, headers=headers, params=params)
+                if page_idx == 0 and resp.status_code == 404:
+                    alt_url = f"https://mybusiness.googleapis.com/v4/{target_location}/reviews"
+                    if alt_url != active_url:
+                        resp_alt = await client.get(alt_url, headers=headers, params={"pageSize": "50"})
+                        if resp_alt.status_code == 200:
+                            active_url = alt_url
+                            resp = resp_alt
+                        else:
+                            resp = resp_alt
+                            active_url = alt_url
+
+                if resp.status_code != 200:
+                    err_detail = self._parse_google_api_error(resp)
+                    logger.warning("GBP list_reviews HTTP %s from %s: %s", resp.status_code, active_url, err_detail)
+                    diag_status = "API_ACCESS_NOT_APPROVED" if resp.status_code == 403 else "API_ERROR"
+                    hint = (
+                        "Google My Business v4 API (mybusiness.googleapis.com) requires Google allowlist approval "
+                        "(Case 9-3922000041344) before live review sync can succeed."
+                        if resp.status_code in (403, 404)
+                        else "Verify Google Cloud quota and OAuth connection."
+                    )
+                    return {
+                        "ok": False,
+                        "reviews": [],
+                        "status": diag_status,
+                        "http_status": resp.status_code,
+                        "error": f"Google Business Profile v4 Reviews API returned HTTP {resp.status_code} ({err_detail}). {hint}",
+                    }
+
+                data = resp.json() or {}
+                all_reviews.extend(data.get("reviews", []))
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+
+            return {
+                "ok": True,
+                "reviews": all_reviews,
+                "status": "OK",
+                "http_status": 200,
+                "error": None,
+            }
+        except Exception as exc:
+            logger.warning("GBP list_reviews request failed for %s: %s", active_url, exc)
+            return {
+                "ok": False,
+                "reviews": [],
+                "status": "API_ERROR",
+                "http_status": None,
+                "error": f"Failed to reach Google Business Profile v4 Reviews API: {exc}",
+            }
+        finally:
+            if should_close:
+                await client.aclose()
+
     async def list_reviews(
         self,
         location_id: Optional[str] = None,
@@ -786,57 +948,8 @@ class GBPService:
         client: Optional[httpx.AsyncClient] = None
     ) -> List[Dict[str, Any]]:
         """Retrieves authentic verified reviews from Google Business Profile API."""
-        if self.is_mock or not bool(settings.GOOGLE_CLIENT_ID and settings.GOOGLE_CLIENT_SECRET):
-            return []
-
-        if db is not None:
-            token = await self.get_valid_access_token(db, client=client)
-            if not token:
-                return []
-
-            stmt = select(GoogleConnection).order_by(GoogleConnection.id.desc()).limit(1)
-            res = await db.execute(stmt)
-            conn = res.scalar_one_or_none()
-            if not conn or not conn.account_id:
-                return []
-
-            target_account = conn.account_id
-            target_location = location_id or conn.location_id
-            if not target_location:
-                return []
-
-            acc_clean = target_account if target_account.startswith("accounts/") else f"accounts/{target_account}"
-            loc_clean = target_location if target_location.startswith("locations/") else f"locations/{target_location}"
-
-            review_url = f"https://mybusiness.googleapis.com/v4/{acc_clean}/{loc_clean}/reviews"
-            headers = {
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json"
-            }
-
-            should_close = False
-            if client is None:
-                client = httpx.AsyncClient(timeout=15.0)
-                should_close = True
-
-            try:
-                resp = await client.get(review_url, headers=headers)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    return data.get("reviews", [])
-                elif resp.status_code == 404:
-                    alt_url = f"https://mybusiness.googleapis.com/v4/{target_location}/reviews"
-                    resp_alt = await client.get(alt_url, headers=headers)
-                    if resp_alt.status_code == 200:
-                        return resp_alt.json().get("reviews", [])
-                return []
-            except Exception:
-                return []
-            finally:
-                if should_close:
-                    await client.aclose()
-
-        return []
+        res = await self.list_reviews_with_status(location_id=location_id, db=db, client=client)
+        return res.get("reviews", [])
 
     async def reply_to_review(
         self,
