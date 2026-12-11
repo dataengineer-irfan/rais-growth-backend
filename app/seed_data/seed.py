@@ -643,12 +643,16 @@ async def seed_initial_data(db: AsyncSession):
             primary_phone="9347453135",
             secondary_phone=None, # Excluded per strict user rule
             whatsapp_number="919347453135",
-            website_url="https://dataengineer-irfan.github.io/RAIS-AGENCIES/",
-            catalogue_url="https://dataengineer-irfan.github.io/RAIS-AGENCIES/catalogue.html",
+            website_url="https://rais-agencies-rct.github.io/",
+            catalogue_url="https://rais-agencies-rct.github.io/#/products",
             primary_category="Wholesale food store",
             secondary_categories="Frozen food store, Restaurant supply store, Packaging supply store, Food products supplier"
         )
         db.add(profile)
+    elif profile.website_url and "dataengineer-irfan.github.io/RAIS-AGENCIES" in profile.website_url:
+        profile.website_url = "https://rais-agencies-rct.github.io/"
+        if not profile.catalogue_url or "dataengineer-irfan.github.io/RAIS-AGENCIES" in profile.catalogue_url:
+            profile.catalogue_url = "https://rais-agencies-rct.github.io/#/products"
 
     # 2. SKUs: tag legacy aliases cleanly & seed canonical 100-SKU storefront master catalog
     legacy_sku_codes = {item["sku"] for item in INITIAL_SKUS}

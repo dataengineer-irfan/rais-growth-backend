@@ -16,7 +16,7 @@ from app.models.entities import YouTubeDriveSetting
 logger = logging.getLogger("rais.video_ai")
 
 DEPOT_PHONE = "9347453135"
-CONNECT_HUB_URL = "https://dataengineer-irfan.github.io/RAIS-AGENCIES/connect.html"
+CONNECT_HUB_URL = "https://rais-agencies-rct.github.io/connect.html"
 DEPOT_ADDRESS = (
     "Beside Indel Money Bank, Sundupalli Road, Opp. Reddies Colony, "
     "Rayachoty – 516269, Annamayya District, Andhra Pradesh"

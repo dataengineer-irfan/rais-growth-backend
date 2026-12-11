@@ -67,10 +67,10 @@ async def oauth_callback(
     Guaranteed zero-500 catch-all to redirect back to cloud dashboard under all conditions.
     """
     try:
-        frontend_url = getattr(settings, "FRONTEND_URL", "https://dataengineer-irfan.github.io/RAIS-AGENCIES").rstrip("/")
+        frontend_url = getattr(settings, "FRONTEND_URL", "https://rais-agencies-rct.github.io").rstrip("/")
         # Hard safety guard: unconditionally eliminate any localhost or 127.0.0.1 redirect
         if not frontend_url or "localhost" in frontend_url or "127.0.0.1" in frontend_url:
-            frontend_url = "https://dataengineer-irfan.github.io/RAIS-AGENCIES"
+            frontend_url = "https://rais-agencies-rct.github.io"
         
         # Build cloud target redirect: if pointing to GitHub Pages, append hash to return straight to admin dashboard
         success_target = f"{frontend_url}/?google_auth=success#/admin" if "github.io" in frontend_url else f"{frontend_url}/?google_auth=success"
@@ -103,7 +103,7 @@ async def oauth_callback(
         import traceback
         traceback.print_exc()
         safe_msg = urllib.parse.quote(str(e))
-        fallback_url = f"https://dataengineer-irfan.github.io/RAIS-AGENCIES/?google_auth=error&error_description={safe_msg}#/admin"
+        fallback_url = f"https://rais-agencies-rct.github.io/?google_auth=error&error_description={safe_msg}#/admin"
         return RedirectResponse(
             url=fallback_url,
             status_code=302

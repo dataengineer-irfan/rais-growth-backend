@@ -69,8 +69,8 @@ class BusinessProfile(Base):
     primary_phone = Column(String(20), default="9347453135", nullable=False)
     secondary_phone = Column(String(20), nullable=True)  # Kept optional, excluded unless verified
     whatsapp_number = Column(String(20), default="919347453135")
-    website_url = Column(String(255), default="https://dataengineer-irfan.github.io/RAIS-AGENCIES/")
-    catalogue_url = Column(String(255), default="https://dataengineer-irfan.github.io/RAIS-AGENCIES/catalogue.html")
+    website_url = Column(String(255), default="https://rais-agencies-rct.github.io/")
+    catalogue_url = Column(String(255), default="https://rais-agencies-rct.github.io/#/products")
     google_maps_url = Column(String(500), nullable=True)
     latitude = Column(Float, default=14.0583)
     longitude = Column(Float, default=78.7523)

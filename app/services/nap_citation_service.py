@@ -22,7 +22,7 @@ class NAPCitationService:
         "place_id": "ChIJWWL3zBgDszsR-lQG81niw0c",
         "google_maps_url": "https://www.google.com/maps/place/RAIS+Agencies/@14.059359,78.759402,17z/data=!3m1!4b1!4m6!3m5!1s0x3bb30318ccf76259:0x47c3e259f30654fa!8m2!3d14.059359!4d78.759402!16s%2Fg%2F11npc8m4rr",
         "direct_review_url": "https://search.google.com/local/writereview?placeid=ChIJWWL3zBgDszsR-lQG81niw0c",
-        "website_url": "https://dataengineer-irfan.github.io/RAIS-AGENCIES/"
+        "website_url": "https://rais-agencies-rct.github.io/"
     }
 
     PLATFORM_TEMPLATES = [

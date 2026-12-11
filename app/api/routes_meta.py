@@ -326,7 +326,7 @@ async def receive_meta_webhook(request: Request, db: AsyncSession = Depends(get_
     processed = 0
     creds = await MetaService.get_credentials(db)
     is_halted = await SchedulerService().check_kill_switch(db)
-    catalog_url = "https://dataengineer-irfan.github.io/RAIS-AGENCIES/#/products"
+    catalog_url = "https://rais-agencies-rct.github.io/#/products"
     safe_reply = (
         f"Namaste! Thank you for contacting RAIS Agencies Rayachoty. "
         f"Browse all 100 commercial SKUs at {catalog_url} or WhatsApp 9347453135 for today's wholesale trade rates."

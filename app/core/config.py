@@ -20,7 +20,7 @@ class Settings(BaseSettings):
     TOKEN_ENCRYPTION_KEY: str = "4f8a92b1c3d5e7f0123456789abcdef0123456789abcdef0123456789abcdef0"
     
     # Frontend Redirect Destination (Default to Cloud Growth Engine Dashboard on GitHub Pages)
-    FRONTEND_URL: str = "https://dataengineer-irfan.github.io/RAIS-AGENCIES"
+    FRONTEND_URL: str = "https://rais-agencies-rct.github.io"
     
     # Google Business Profile API Settings
     GOOGLE_CLIENT_ID: str = ""
@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     # Google Places, Analytics & Search Console
     GOOGLE_PLACES_API_KEY: str = ""
     GA4_PROPERTY_ID: str = ""
-    GSC_SITE_URL: str = "https://dataengineer-irfan.github.io/RAIS-AGENCIES/"
+    GSC_SITE_URL: str = "https://rais-agencies-rct.github.io/"
 
     # WhatsApp Business Cloud API (Meta Graph v21.0)
     WHATSAPP_ACCESS_TOKEN: str = ""
@@ -70,7 +70,7 @@ class Settings(BaseSettings):
     VERIFIED_BUSINESS_NAME: str = "RAIS Agencies"
     VERIFIED_PHONE: str = "9347453135"
     VERIFIED_ADDRESS: str = "Beside Indel Money Bank, Sundupalli Road, Near Reddies Colony, Rayachoty – 516269"
-    VERIFIED_WEBSITE: str = "https://dataengineer-irfan.github.io/RAIS-AGENCIES/"
+    VERIFIED_WEBSITE: str = "https://rais-agencies-rct.github.io/"
     
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
