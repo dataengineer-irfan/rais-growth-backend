@@ -58,6 +58,7 @@ class Settings(BaseSettings):
         "https://rais-growth-backend-us.onrender.com",
         "https://rais-growth-backend-vdmt.onrender.com",
         "https://rais-growth-backend.onrender.com",
+        "https://rais-agencies-rct.github.io",
         "https://dataengineer-irfan.github.io",
         "http://localhost:5173",
         "http://localhost:4173",
